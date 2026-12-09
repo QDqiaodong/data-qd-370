@@ -23,6 +23,7 @@ def main():
         command = json.load(handle)
     op = command['op']
     result = {}
+    rchar_before = None
     try:
         if op == 'read':
             generation, data = hex_image.read(
@@ -36,6 +37,20 @@ def main():
         elif op == 'size':
             result = {'size': directory_size(root),
                       'pending': os.path.exists(os.path.join(root, 'pending.json'))}
+        elif op == 'enable_repair':
+            hex_image.enable_repair(root, command['reserve'])
+            result = {'ok': True}
+        elif op == 'repair':
+            suspects = command['suspects']
+            # Measure the process's read-character count across the call.
+            with open('/proc/self/io', encoding='utf-8') as handle:
+                rchar_before = int(
+                    next(line for line in handle if line.startswith('rchar:')).split()[1])
+            repaired = hex_image.repair_pages(root, suspects)
+            with open('/proc/self/io', encoding='utf-8') as handle:
+                rchar_after = int(
+                    next(line for line in handle if line.startswith('rchar:')).split()[1])
+            result = {'repaired': list(repaired), 'rchar': rchar_after - rchar_before}
         elif op == 'publish':
             gate = command.get('gate')
 

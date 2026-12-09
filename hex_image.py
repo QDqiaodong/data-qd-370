@@ -7,7 +7,9 @@ plus a small JSON metadata file, and coordinates processes with file locks.
 On top of the store it provides a bounded incremental mirror subscription
 (``mirror_begin``/``mirror_end``/``mirror_export``) and standby-side staging
 and takeover (``mirror_stage``/``mirror_promote``) that hand a fixed target
-generation to an independent backup store through a size-bounded spool.
+generation to an independent backup store through a size-bounded spool.  A main
+station can additionally opt into bounded bad-page repair
+(``enable_repair``/``repair_pages``) backed by a caller-owned reserve directory.
 """
 import contextlib
 import fcntl
@@ -16,6 +18,7 @@ import json
 import os
 import secrets
 import shutil
+import zlib
 from dataclasses import dataclass
 from string import hexdigits
 
@@ -41,12 +44,20 @@ MIRROR_STAGING = 'staging'
 MIRROR_MAX_UNION_PAGES = 64
 MIRROR_SPOOL_LIMIT = 320 * 1024   # logical bytes of every file in the spool
 
+# Bounded bad-page repair constants.
+REPAIR_STATE = 'state.json'       # binding + confirmed damage, inside reserve
+REPAIR_COPIES = 'copies'          # compressed recovery copies, inside reserve
+REPAIR_RESERVE_LIMIT = 320 * 1024  # logical bytes of every file in reserve
+REPAIR_MAX_SUSPECTS = 8
+REPAIR_MAX_RECOVERED = 2          # at most two real corruptions per repair
+_REPAIR_MAGIC = b'HIREPAIR1\n'
+
 _META = 'metadata.json'
 _LOCK = 'lock'
 _TXN_LOCK = 'txn.lock'
 _PENDING = 'pending.json'
 _PAGES = 'pages'
-
+_REPAIR = 'repair.json'           # root-side binding to the reserve directory
 
 class HexError(ValueError):
     pass
@@ -182,11 +193,25 @@ def _page_path(root, digest):
     return os.path.join(root, _PAGES, digest[:2], digest)
 
 
-def _write_page(root, content):
-    """Persist a page blob if absent; return its content hash."""
+def _write_page(root, content, verify=False):
+    """Persist a page blob if absent; return its content hash.
+
+    With ``verify`` set (an repair-enabled store), an existing blob is read
+    back and replaced when its bytes no longer match the address, so incoming
+    revision material can durably restore a previously damaged page body.
+    """
     digest = hashlib.sha256(content).hexdigest()
     path = _page_path(root, digest)
-    if not os.path.exists(path):
+    healthy = os.path.exists(path)
+    if healthy and verify:
+        try:
+            with open(path, 'rb') as handle:
+                existing = handle.read()
+            healthy = (len(existing) == len(content)
+                       and hashlib.sha256(existing).hexdigest() == digest)
+        except OSError:
+            healthy = False
+    if not healthy:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         tmp = path + '.tmp'
         with open(tmp, 'wb') as handle:
@@ -243,6 +268,10 @@ def _recover(root):
             _gc(root, meta)
         except (OSError, ValueError, json.JSONDecodeError):
             pass
+        try:
+            _repair_reconcile(root, meta)
+        except (OSError, ValueError, json.JSONDecodeError, zlib.error):
+            pass
         _fsync_dir(root)
     finally:
         fcntl.flock(txn_fd, fcntl.LOCK_UN)
@@ -256,6 +285,410 @@ def _ensure_initialized(root):
         if not os.path.exists(path):
             with open(path, 'w', encoding='utf-8'):
                 pass
+
+
+# ---------------------------------------------------------------------------
+# Bounded bad-page repair
+#
+# ``enable_repair`` permanently binds one store to one caller-owned ``reserve``
+# directory.  The reserve holds a small JSON state file (binding, and the set of
+# digests a repair has already confirmed corrupt across restarts) plus one
+# compressed recovery copy per digest a live generation references.  Copies are
+# captured at enable time, for incoming revision material, and for the surviving
+# generations after every commit, so all recoveries are pure decompression.
+# Repair material is guarded by an exclusive reserve lock that is never taken
+# while a distinct store lock is held, and a store lock is never taken while the
+# reserve lock is held, so reads, publishes and repairs never stall in a cycle.
+#
+# Corruption is always a *whole page body* called out by its SHA-256: blob
+# bodies are addressed by digest, so every address sharing a digest shares
+# exactly one physical body.  ``read`` verifies that body before returning it.
+# ---------------------------------------------------------------------------
+
+def _handoff_alive(root, pending):
+    """Whether ``pending`` belongs to a publisher that is still running."""
+    txn_fd = os.open(os.path.join(root, _TXN_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            fcntl.flock(txn_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(txn_fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(txn_fd)
+
+
+def _repair_state_path(reserve):
+    return os.path.join(os.fspath(reserve), REPAIR_STATE)
+
+
+def _repair_copy_dir(reserve):
+    return os.path.join(os.fspath(reserve), REPAIR_COPIES)
+
+
+def _repair_copy_path(reserve, digest):
+    return os.path.join(_repair_copy_dir(reserve), digest)
+
+
+def _repair_read_state(reserve):
+    try:
+        with open(_repair_state_path(reserve), encoding='utf-8') as handle:
+            state = json.load(handle)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(state, dict) or state.get('magic') != 'HIREPAIR1':
+        return None
+    return state
+
+
+def _repair_write_state(reserve, state):
+    """Atomically replace the reserve state, fsyncing file and directory."""
+    path = _repair_state_path(reserve)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as handle:
+        json.dump(state, handle, separators=(',', ':'), sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    _fsync_dir(os.fspath(reserve))
+
+
+def _repair_copy_digests(reserve):
+    """Digests whose compressed recovery copy is present in the reserve."""
+    try:
+        names = os.listdir(_repair_copy_dir(reserve))
+    except OSError:
+        return set()
+    return {name for name in names if len(name) == 64}
+
+
+def _repair_copy_store(reserve, digest, body):
+    """Persist a compressed recovery copy atomically; idempotent."""
+    path = _repair_copy_path(reserve, digest)
+    if os.path.exists(path):
+        return
+    os.makedirs(_repair_copy_dir(reserve), exist_ok=True)
+    encoded = zlib.compress(body, 9)
+    tmp = path + '.tmp'
+    with open(tmp, 'wb') as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    _fsync_dir(_repair_copy_dir(reserve))
+
+
+def _repair_copy_load(reserve, digest):
+    """Return the decompressed recovery body if it still hashes correctly."""
+    try:
+        with open(_repair_copy_path(reserve, digest), 'rb') as handle:
+            encoded = handle.read()
+    except OSError:
+        return None
+    try:
+        body = zlib.decompress(encoded)
+    except zlib.error:
+        return None
+    return body if _body_ok(digest, body) else None
+
+
+def _repair_copy_drop(reserve, digest):
+    try:
+        os.unlink(_repair_copy_path(reserve, digest))
+    except OSError:
+        return
+    _fsync_dir(_repair_copy_dir(reserve))
+
+
+def _repair_known_damaged(root, reserve, needed):
+    """Return the digests in ``needed`` still known to be corrupted.
+
+    A page is corrupted exactly when its body no longer hashes to its digest.
+    That is also the durable cross-process record: writing an exact body back
+    (a successful repair or incoming revision material carrying the digest)
+    makes the page whole again.  Confirmation records for pages that have since
+    become whole are dropped here, which needs the reserve lock, so the caller
+    must hold it.
+    """
+    if reserve is None:
+        return set()
+    state = _repair_read_state(reserve)
+    if state is None:
+        return set()
+    damaged = set()
+    for digest in needed:
+        if not _body_ok(digest, _page_body(root, digest)):
+            damaged.add(digest)
+    confirmed = state.get('confirmed', [])
+    still_bad = sorted(digest for digest in confirmed
+                       if not _body_ok(digest, _page_body(root, digest)))
+    if still_bad != list(confirmed):
+        state['confirmed'] = still_bad
+        _repair_write_state(reserve, state)
+    return damaged
+
+
+def _page_body(root, digest):
+    """Return the stored body for ``digest`` or None when absent/unreadable."""
+    try:
+        with open(_page_path(root, digest), 'rb') as handle:
+            return handle.read()
+    except OSError:
+        return None
+
+
+def _body_ok(digest, body):
+    return body is not None and hashlib.sha256(body).hexdigest() == digest
+
+
+def _page_usable(root, digest):
+    """Whether a page body may be served as a normal result.
+
+    Only a body whose bytes hash exactly to its address is served.  A page a
+    repair confirmed corrupt stays corrupt until something durably restores the
+    original bytes -- a successful ``repair_pages`` or incoming revision
+    material carrying the same digest -- never a read-time substitution from
+    the reserve.  This differs from a merely whole body only in prose: a page
+    is corrupt here exactly while its bytes do not hash to its digest.
+    """
+    return _body_ok(digest, _page_body(root, digest))
+
+
+def _live_generations(meta):
+    """Generations still reachable by a reader: current plus any pinned one."""
+    generations = {str(meta['current'])}
+    pinned = meta.get('pinned')
+    if pinned is not None:
+        generations.add(str(pinned['generation']))
+    return generations
+
+
+def _referenced_digests(meta):
+    digests = set()
+    for generation in _live_generations(meta):
+        digests.update(meta['generations'].get(generation, ()))
+    return digests
+
+
+def _repair_read_state_by_root(root):
+    """Locate the reserve bound to ``root`` via the store's small binding file."""
+    try:
+        with open(os.path.join(root, _REPAIR), encoding='utf-8') as handle:
+            binding = json.load(handle)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    reserve = binding.get('reserve') if isinstance(binding, dict) else None
+    if not isinstance(reserve, str):
+        return None
+    state = _repair_read_state(reserve)
+    if state is None:
+        return None
+    if os.path.abspath(state.get('root', '')) != os.path.abspath(root):
+        return None
+    return state
+
+
+@contextlib.contextmanager
+def _repair_reserve_lock(reserve):
+    """Exclusive repair-section lock living inside the reserve directory."""
+    reserve = os.fspath(reserve)
+    fd = os.open(os.path.join(reserve, 'lock'), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _repair_reconcile(root, meta):
+    """Make the reserve match the live generations after a metadata change.
+
+    Called with the store lock held, right after a commit, release, abort,
+    rollback or first reopen.  A recovery copy is guaranteed for every digest a
+    surviving generation still references, so the generations left behind keep
+    the same bad-page recovery capability.  A surviving live body already
+    damaged at this point is restored from its copy: such a body was whole when
+    the surviving generation was committed, so its copy must exist.  Copies and
+    confirmed records for digests no surviving generation references are
+    dropped, keeping the reserve within its bound.
+    """
+    state = _repair_read_state_by_root(root)
+    if state is None:
+        return
+    reserve = state['reserve']
+    live = _referenced_digests(meta)
+    with _repair_reserve_lock(reserve):
+        disk = _repair_read_state(reserve)
+        if disk is None:
+            return
+        present = _repair_copy_digests(reserve)
+        for digest in live:
+            body = _page_body(root, digest)
+            if _body_ok(digest, body):
+                if digest not in present:
+                    _repair_copy_store(reserve, digest, body)
+                    present.add(digest)
+            elif digest in present:
+                recovered = _repair_copy_load(reserve, digest)
+                if recovered is not None:
+                    _write_page(root, recovered, verify=True)
+        for digest in present - live:
+            _repair_copy_drop(reserve, digest)
+        confirmed = [digest for digest in disk.get('confirmed', []) if digest in live]
+        if confirmed != list(disk.get('confirmed', [])):
+            disk['confirmed'] = confirmed
+            _repair_write_state(reserve, disk)
+
+
+def enable_repair(root, reserve):
+    """Enable bounded bad-page repair for a station's main store.
+
+    ``reserve`` is an independent, caller-provided directory that must be
+    empty of foreign content when first bound and keeps the recovery material
+    usable across process restarts.  Enabling succeeds only on an installed
+    store whose in-use pages are all healthy and that has no live handoff.  Repeating it
+    for the same store and directory succeeds; binding a different directory
+    to the store, or the same store to a different directory, raises
+    ``StoreError('state')``.  A standby store is never repair-enabled.
+    """
+    root = _root(root)
+    reserve = os.fspath(reserve)
+    _ensure_initialized(root)
+    with _locked(root, _LOCK):
+        _recover(root)
+        meta = _load_meta(root)
+        current_binding = _repair_read_state_by_root(root)
+        existing = _repair_read_state(reserve)
+        # Repeat enable for the same binding is a no-op.
+        if current_binding is not None:
+            if os.path.abspath(current_binding['reserve']) != os.path.abspath(reserve):
+                raise StoreError('state')
+            return None
+        if existing is not None:
+            # The reserve already serves some store; it cannot be rebound.
+            raise StoreError('state')
+        pending = os.path.join(root, _PENDING)
+        if os.path.exists(pending) and _handoff_alive(root, pending):
+            raise StoreError('state')
+        allowed = {REPAIR_COPIES, 'lock', REPAIR_STATE, REPAIR_STATE + '.tmp'}
+        leftovers = set(os.listdir(reserve))
+        if leftovers and not leftovers <= allowed:
+            # A non-empty, foreign directory cannot become the reserve.
+            raise StoreError('state')
+        # Every in-use page body must be byte-perfect right now; capture each
+        # into the reserve so later damage anywhere can be repaired exactly.
+        for digest in sorted(_referenced_digests(meta)):
+            body = _page_body(root, digest)
+            if not _body_ok(digest, body):
+                raise StoreError('corrupt')
+            _repair_copy_store(reserve, digest, body)
+        state = {
+            'magic': 'HIREPAIR1',
+            'root': os.path.abspath(root),
+            'reserve': os.path.abspath(reserve),
+            'confirmed': [],
+        }
+        _repair_write_state(reserve, state)
+        tmp = os.path.join(root, _REPAIR + '.tmp')
+        with open(tmp, 'w', encoding='utf-8') as handle:
+            json.dump({'reserve': os.path.abspath(reserve)}, handle)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, os.path.join(root, _REPAIR))
+        _fsync_dir(root)
+    return None
+
+
+def _repair_validate_suspects(suspects):
+    if isinstance(suspects, (str, bytes)):
+        raise StoreError('range')
+    try:
+        items = list(suspects)
+    except TypeError as exc:
+        raise StoreError('range') from exc
+    if not 1 <= len(items) <= REPAIR_MAX_SUSPECTS:
+        raise StoreError('range')
+    digests = []
+    for item in items:
+        if (not isinstance(item, str) or len(item) != 64
+                or item != item.lower()
+                or any(char not in '0123456789abcdef' for char in item)):
+            raise StoreError('range')
+        if item not in digests:
+            digests.append(item)
+    return digests
+
+
+def repair_pages(root, suspects):
+    """Verify and, when bounded, byte-exactly restore suspect page bodies.
+
+    ``suspects`` lists this repair's whole set of 1..8 distinct lowercase
+    SHA-256 digests still referenced by the current or pinned generation.  A
+    malformed list raises ``StoreError('range')``; a digest nothing references
+    raises ``StoreError('stale')``.  Digests listed but intact are fine;
+    unlisted bodies are trusted to be intact.  At most two real corruptions are
+    recoverable and are restored byte exactly, returning a lexicographically
+    sorted tuple of repaired digests.  Three or more corruptions raise
+    ``StoreError('unrecoverable')`` without rewriting any bad body, yet the
+    confirmed damage is persisted in the reserve and survives restarts until
+    repaired or no longer referenced.  A repair never changes a generation or
+    the quality-control credential.
+    """
+    root = _root(root)
+    _ensure_initialized(root)
+    digests = _repair_validate_suspects(suspects)
+
+    with _locked(root, _LOCK):
+        _recover(root)
+        meta = _load_meta(root)
+        live = _referenced_digests(meta)
+    if any(digest not in live for digest in digests):
+        raise StoreError('stale')
+
+    state = _repair_read_state_by_root(root)
+    if state is None:
+        raise StoreError('state')
+    reserve = state['reserve']
+
+    # Never hold the store lock while taking the reserve lock: a publisher
+    # waiting at the gate must stay able to reopen the store.
+    with _repair_reserve_lock(reserve):
+        state = _repair_read_state(reserve)
+        if state is None:
+            raise StoreError('state')
+        confirmed = set(state.get('confirmed', []))
+        # A listed digest is damaged exactly when the body on disk does not hash
+        # to it.  Listing an already-sound digest (even one previously
+        # confirmed) is a no-op that answers with the empty tuple.
+        damaged = []
+        for digest in digests:
+            if _body_ok(digest, _page_body(root, digest)):
+                confirmed.discard(digest)
+                continue
+            damaged.append(digest)
+
+        if len(damaged) > REPAIR_MAX_RECOVERED:
+            confirmed.update(damaged)
+            state['confirmed'] = sorted(confirmed)
+            _repair_write_state(reserve, state)
+            raise StoreError('unrecoverable')
+
+        for digest in damaged:
+            body = _repair_copy_load(reserve, digest)
+            if body is None:
+                # No usable copy: the damage cannot be undone byte exactly.
+                confirmed.add(digest)
+                state['confirmed'] = sorted(confirmed)
+                _repair_write_state(reserve, state)
+                raise StoreError('unrecoverable')
+            _write_page(root, body, verify=True)
+            confirmed.discard(digest)
+        state['confirmed'] = sorted(confirmed)
+        _repair_write_state(reserve, state)
+
+    return tuple(sorted(damaged))
 
 
 def _collect_pages(spans):
@@ -340,10 +773,18 @@ def release(root, token):
             meta['generations'].pop(old_generation, None)
         _save_meta(root, meta)
         _gc(root, meta)
+        _repair_reconcile(root, meta)
 
 
 def read(root, token, start, size):
-    """Read at most one page of bytes from the current or a pinned generation."""
+    """Read at most one page of bytes from the current or a pinned generation.
+
+    In a repair-enabled store the addressed page body is verified against its
+    SHA-256 before any byte is handed back; a missing, truncated or altered
+    body raises ``StoreError('corrupt')`` while other intact pages of the same
+    generation remain readable.  Stores that never enabled repair keep the
+    original byte-for-byte behavior.
+    """
     root = _root(root)
     _ensure_initialized(root)
     if size < 0 or size > PAGE_SIZE:
@@ -367,7 +808,14 @@ def read(root, token, start, size):
             raise StoreError('range')
         if size == 0:
             return generation, b''
-        with open(_page_path(root, hashes[first]), 'rb') as handle:
+        digest = hashes[first]
+        state = _repair_read_state_by_root(root)
+        if state is not None:
+            if not _page_usable(root, digest):
+                raise StoreError('corrupt')
+            offset = start - first * PAGE_SIZE
+            return generation, _page_body(root, digest)[offset:offset + size]
+        with open(_page_path(root, digest), 'rb') as handle:
             handle.seek(start - first * PAGE_SIZE)
             data = handle.read(size)
         return generation, data
@@ -398,9 +846,16 @@ def publish(root, expected, source, at_gate):
         if not 1 <= len(pages) <= MAX_REVISION_PAGES:
             raise HexError(
                 f'revision must cover 1..{MAX_REVISION_PAGES} complete aligned pages')
+        repair_state = _repair_read_state_by_root(root)
         candidate = list(meta['generations'][str(meta['current'])])
         for index, content in pages.items():
-            candidate[index] = _write_page(root, content)
+            digest = _write_page(
+                root, content, verify=repair_state is not None)
+            candidate[index] = digest
+            if repair_state is not None:
+                # Incoming correct material hands the candidate a recovery copy
+                # and, if it matches a currently damaged page, restores it.
+                _repair_copy_store(repair_state['reserve'], digest, content)
         # Candidate bytes are now durable; record the handoff before the main
         # lock is released.
         tmp = pending + '.tmp'
@@ -425,6 +880,7 @@ def publish(root, expected, source, at_gate):
                 rollback_meta = _load_meta(root)
                 os.unlink(pending)
                 _gc(root, rollback_meta)
+                _repair_reconcile(root, rollback_meta)
                 _fsync_dir(root)
             handoff_open = False
             fcntl.flock(lock_fd, fcntl.LOCK_EX)
@@ -446,6 +902,21 @@ def publish(root, expected, source, at_gate):
         if slots > MAX_PAGE_SLOTS:
             raise StoreError('capacity')
 
+        if _repair_read_state_by_root(root) is not None:
+            # The candidate and every reference still pinned must be free of
+            # known corruption before this generation may become current.  A
+            # digest whose reference both sides drop no longer blocks, even if
+            # the dying old generation cannot be recovered whole.
+            needed = set(candidate)
+            pinned_generation = meta.get('pinned')
+            if pinned_generation is not None:
+                needed |= set(meta['generations'][str(pinned_generation['generation'])])
+            with _repair_reserve_lock(repair_state['reserve']):
+                damaged = _repair_known_damaged(
+                    root, repair_state['reserve'], needed)
+            if damaged:
+                raise StoreError('corrupt')
+
         new_generation = meta['current'] + 1
         meta['generations'][str(new_generation)] = candidate
         meta['current'] = new_generation
@@ -461,6 +932,23 @@ def publish(root, expected, source, at_gate):
         os.unlink(pending)
         handoff_open = False
         _gc(root, meta)
+        _repair_reconcile(root, meta)
+        if repair_state is not None:
+            # The surviving set (new current plus any still-pinned reference)
+            # must keep a recovery copy for every referenced digest, made while
+            # still holding the store lock so no repairer needs the store.  The
+            # commit has already happened, so this is best-effort like the
+            # mirror hook and cannot change publish's result.
+            live = _referenced_digests(meta)
+            try:
+                with _repair_reserve_lock(repair_state['reserve']):
+                    present = _repair_copy_digests(repair_state['reserve'])
+                    for digest in live - present:
+                        body = _page_body(root, digest)
+                        if _body_ok(digest, body):
+                            _repair_copy_store(repair_state['reserve'], digest, body)
+            except (OSError, ValueError):
+                pass
         _fsync_dir(root)
         # Successful commit only: an aborted or killed handoff never reaches
         # this point and therefore never counts toward the mirror subscription.
@@ -477,6 +965,7 @@ def publish(root, expected, source, at_gate):
             meta = _load_meta(root)
             os.unlink(pending)
             _gc(root, meta)
+            _repair_reconcile(root, meta)
             _fsync_dir(root)
         fcntl.flock(lock_fd, fcntl.LOCK_UN)
         os.close(lock_fd)
