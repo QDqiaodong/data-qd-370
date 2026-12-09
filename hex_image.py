@@ -3,6 +3,11 @@
 The module also provides a local, cross-process reopenable reference-image
 store.  The store keeps whole 4 KiB aligned pages as content-addressed blobs
 plus a small JSON metadata file, and coordinates processes with file locks.
+
+On top of the store it provides a bounded incremental mirror subscription
+(``mirror_begin``/``mirror_end``/``mirror_export``) and standby-side staging
+and takeover (``mirror_stage``/``mirror_promote``) that hand a fixed target
+generation to an independent backup store through a size-bounded spool.
 """
 import contextlib
 import fcntl
@@ -10,6 +15,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 from dataclasses import dataclass
 from string import hexdigits
 
@@ -25,6 +31,15 @@ PAGE_COUNT = IMAGE_END // PAGE_SIZE   # 256 pages per generation
 MAX_REVISION_PAGES = 64
 MAX_PAGE_SLOTS = 272
 MAX_STORE_BYTES = 1440 * 1024
+
+# Bounded incremental mirror constants.
+MIRROR_DIR = 'mirror'              # registry inside the main root; staging in backup
+MIRROR_REGISTRY = 'registry.json'
+MIRROR_SPOOL_STATE = 'state.json'
+MIRROR_SPOOL_PAGES = 'pages'
+MIRROR_STAGING = 'staging'
+MIRROR_MAX_UNION_PAGES = 64
+MIRROR_SPOOL_LIMIT = 320 * 1024   # logical bytes of every file in the spool
 
 _META = 'metadata.json'
 _LOCK = 'lock'
@@ -447,6 +462,10 @@ def publish(root, expected, source, at_gate):
         handoff_open = False
         _gc(root, meta)
         _fsync_dir(root)
+        # Successful commit only: an aborted or killed handoff never reaches
+        # this point and therefore never counts toward the mirror subscription.
+        # The hook is best-effort bookkeeping and cannot change publish's result.
+        _mirror_note_publish(root, meta, new_generation, pages)
         committed = True
         return new_generation
     finally:
@@ -463,3 +482,423 @@ def publish(root, expected, source, at_gate):
         os.close(lock_fd)
         fcntl.flock(txn_fd, fcntl.LOCK_UN)
         os.close(txn_fd)
+
+
+# ---------------------------------------------------------------------------
+# Bounded incremental mirror
+#
+# A mirror subscription watches one main store.  ``mirror_begin`` records the
+# caller's private spool directory in a tiny registry inside the main root; the
+# post-commit hook of ``publish`` feeds the subscription the next two *successful*
+# revisions.  The second committed generation is the fixed delivery target.
+#
+# All transfer state that must survive an export-process abort -- the two
+# generation codes, the full per-page SHA-256 tuples and the complete bodies of
+# the pages that actually differ -- lives in the caller's spool, so a reopened
+# export can finish the original target even after the main store has published
+# newer generations and garbage-collected the old ones.
+# ---------------------------------------------------------------------------
+
+def _mirror_registry_path(root):
+    return os.path.join(root, MIRROR_DIR, MIRROR_REGISTRY)
+
+
+def _mirror_spool_dir(spool):
+    return os.path.join(os.fspath(spool), MIRROR_DIR)
+
+
+def _mirror_state_path(spool):
+    return os.path.join(_mirror_spool_dir(spool), MIRROR_SPOOL_STATE)
+
+
+def _mirror_spool_pages_dir(spool):
+    return os.path.join(_mirror_spool_dir(spool), MIRROR_SPOOL_PAGES)
+
+
+def _mirror_stage_dir(backup, key):
+    return os.path.join(backup, MIRROR_DIR, MIRROR_STAGING, key)
+
+
+def _mirror_read_json(path):
+    with open(path, encoding='utf-8') as handle:
+        return json.load(handle)
+
+
+def _mirror_write_json(path, obj):
+    """Atomically replace a JSON file and fsync the containing directory."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as handle:
+        json.dump(obj, handle, separators=(',', ':'))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    _fsync_dir(directory)
+
+
+def _mirror_load_registry(root):
+    """Return the active subscription registry, or None when there is none."""
+    try:
+        registry = _mirror_read_json(_mirror_registry_path(root))
+    except FileNotFoundError:
+        return None
+    if not isinstance(registry, dict) or not isinstance(registry.get('spool'), str):
+        return None
+    return registry
+
+
+def _mirror_offer_parts(offer):
+    """Validate an offer and return normalized ``(start, target, start_d, target_d)``."""
+    try:
+        start_gen, target_gen, start_digests, target_digests = offer
+    except (TypeError, ValueError) as exc:
+        raise StoreError('mirror_integrity') from exc
+    start_digests = list(start_digests)
+    target_digests = list(target_digests)
+    if (len(start_digests) != PAGE_COUNT
+            or len(target_digests) != PAGE_COUNT):
+        raise StoreError('mirror_integrity')
+    return start_gen, target_gen, start_digests, target_digests
+
+
+def _mirror_offer_key(start_gen, target_gen, start_digests, target_digests):
+    payload = json.dumps(
+        [start_gen, target_gen, start_digests, target_digests],
+        separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _mirror_store_page(directory, page, data, digest):
+    """Persist one complete page body atomically under ``directory/<page>``."""
+    os.makedirs(directory, exist_ok=True)
+    dest = os.path.join(directory, str(page))
+    if os.path.exists(dest) and os.path.getsize(dest) == PAGE_SIZE:
+        with open(dest, 'rb') as handle:
+            if hashlib.sha256(handle.read()).hexdigest() == digest:
+                return
+    tmp = dest + '.tmp'
+    with open(tmp, 'wb') as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, dest)
+    _fsync_dir(directory)
+
+
+def _mirror_note_publish(root, meta, generation, touched_pages):
+    """Record a committed publish against the root's active mirror subscription.
+
+    Invoked by ``publish`` while the main lock is held.  Mirror bookkeeping is
+    deliberately best effort: any failure here is swallowed so that the main
+    publish still returns its new generation exactly as contracted.
+    """
+    try:
+        registry = _mirror_load_registry(root)
+        if registry is None:
+            return
+        spool = registry['spool']
+        state_path = _mirror_state_path(spool)
+        try:
+            state = _mirror_read_json(state_path)
+        except (FileNotFoundError, json.JSONDecodeError):
+            return
+        if not isinstance(state, dict):
+            return
+        # The target is fixed by the second successful publish; later
+        # revisions (including the generation used to overwrite unsent pages)
+        # never move it.  A cancelled subscription stays cancelled.
+        if state.get('status') == 'cancelled' or state.get('target_gen') is not None:
+            return
+
+        pages = sorted({int(page) for page in touched_pages})
+        state.setdefault('events', []).append({'gen': generation, 'pages': pages})
+        if len(state['events']) < 2:
+            _mirror_write_json(state_path, state)
+            return
+
+        union_pages = sorted({page for event in state['events']
+                              for page in event['pages']})
+        state['union_pages'] = union_pages
+        if len(union_pages) > MIRROR_MAX_UNION_PAGES:
+            # Bounded capacity exceeded: cancel the mirror.  The two publishes
+            # have already committed and remain fully available in the root.
+            state['status'] = 'cancelled'
+            state['cancel_reason'] = 'mirror_capacity'
+            _mirror_write_json(state_path, state)
+            return
+
+        target_digests = list(meta['generations'][str(generation)])
+        start_digests = list(state['start_digests'])
+        diff_pages = [page for page in range(PAGE_COUNT)
+                      if start_digests[page] != target_digests[page]]
+        state['target_gen'] = generation
+        state['target_digests'] = target_digests
+        state['diff_pages'] = diff_pages
+
+        # Capture the deliverable bodies before marking the target ready.  The
+        # state file is the commit marker and is replaced last; every body it
+        # references is already durable in the spool.
+        pages_dir = _mirror_spool_pages_dir(spool)
+        for page in diff_pages:
+            digest = target_digests[page]
+            source = _page_path(root, digest)
+            with open(source, 'rb') as handle:
+                body = handle.read()
+            if (len(body) != PAGE_SIZE
+                    or hashlib.sha256(body).hexdigest() != digest):
+                raise StoreError('state')
+            _mirror_store_page(pages_dir, page, body, digest)
+
+        _mirror_write_json(state_path, state)
+    except Exception:
+        # Never let mirror tracking perturb the main store's publish contract.
+        pass
+
+
+def mirror_begin(root, spool, expected):
+    """Open the single bounded mirror subscription on ``root``.
+
+    The subscription starts at generation ``expected`` (the generation the
+    standby already holds) and delivers the target fixed by the next two
+    successful publishes.  ``spool`` is a caller-owned empty directory, kept
+    separate from both the main root and the standby root.  Returns the
+    subscription id.
+    """
+    root = _root(root)
+    spool = os.fspath(spool)
+    _ensure_initialized(root)
+    with _locked(root, _LOCK):
+        _recover(root)
+        meta = _load_meta(root)
+        if expected != meta['current']:
+            raise StoreError('stale')
+        if _mirror_load_registry(root) is not None:
+            raise StoreError('state')
+
+        start_digests = list(meta['generations'][str(expected)])
+        spool_dir = _mirror_spool_dir(spool)
+        os.makedirs(_mirror_spool_pages_dir(spool), exist_ok=True)
+        state = {
+            'id': secrets.token_hex(16),
+            'start_gen': expected,
+            'start_digests': start_digests,
+            'events': [],
+            'union_pages': None,
+            'target_gen': None,
+            'target_digests': None,
+            'diff_pages': None,
+            'status': 'active',
+            'cancel_reason': None,
+        }
+        _mirror_write_json(_mirror_state_path(spool), state)
+
+        registry_dir = os.path.join(root, MIRROR_DIR)
+        os.makedirs(registry_dir, exist_ok=True)
+        registry = {'spool': os.path.abspath(spool), 'id': state['id']}
+        _mirror_write_json(_mirror_registry_path(root), registry)
+    return state['id']
+
+
+def mirror_end(root):
+    """End the root's mirror subscription and release mirror-private data.
+
+    Idempotent: calling it when no subscription is registered is a no-op.
+    """
+    root = _root(root)
+    _ensure_initialized(root)
+    with _locked(root, _LOCK):
+        _recover(root)
+        registry = _mirror_load_registry(root)
+        if registry is None:
+            return None
+        try:
+            os.unlink(_mirror_registry_path(root))
+        except FileNotFoundError:
+            pass
+        try:
+            os.rmdir(os.path.join(root, MIRROR_DIR))
+        except OSError:
+            # The directory may hold nothing else of ours; leave it if not empty.
+            pass
+        spool = registry.get('spool')
+        if isinstance(spool, str):
+            shutil.rmtree(_mirror_spool_dir(spool), ignore_errors=True)
+    return None
+
+
+def mirror_export(root, acknowledged, receive):
+    """Stream the fixed target's changed pages that are not yet acknowledged.
+
+    Returns the offer ``(start_gen, target_gen, start_digests, target_digests)``
+    with 256 lowercase SHA-256 tuples ordered by page address.  Once the target
+    exists, changed unacknowledged pages are offered to ``receive`` in ascending
+    page order, each with its complete 4096-byte body, exactly once per call.
+    Pages successfully staged on the standby are reported through
+    ``acknowledged`` on the next (possibly reopened) call.
+    """
+    root = _root(root)
+    registry = _mirror_load_registry(root)
+    if registry is None:
+        raise StoreError('state')
+    spool = registry['spool']
+    try:
+        state = _mirror_read_json(_mirror_state_path(spool))
+    except (FileNotFoundError, json.JSONDecodeError) as exc:
+        raise StoreError('state') from exc
+
+    if state.get('status') == 'cancelled':
+        raise StoreError(state.get('cancel_reason') or 'mirror_capacity')
+    target_gen = state.get('target_gen')
+    if target_gen is None:
+        raise StoreError('mirror_pending')
+
+    start_gen = state['start_gen']
+    start_digests = tuple(state['start_digests'])
+    target_digests = tuple(state['target_digests'])
+    offer = (start_gen, target_gen, start_digests, target_digests)
+
+    acknowledged_pages = set()
+    for item in acknowledged or ():
+        try:
+            acknowledged_pages.add(int(item))
+        except (TypeError, ValueError) as exc:
+            raise StoreError('state') from exc
+
+    pages_dir = _mirror_spool_pages_dir(spool)
+    for page in state['diff_pages']:
+        page = int(page)
+        if page in acknowledged_pages:
+            continue
+        digest = target_digests[page]
+        body = None
+        try:
+            with open(os.path.join(pages_dir, str(page)), 'rb') as handle:
+                body = handle.read()
+        except FileNotFoundError:
+            body = None
+        if (body is None or len(body) != PAGE_SIZE
+                or hashlib.sha256(body).hexdigest() != digest):
+            # Defensive fallback: the main store may still hold the blob even
+            # though the spool copy is absent.  Persist it for later resumes.
+            try:
+                with open(_page_path(root, digest), 'rb') as handle:
+                    body = handle.read()
+            except FileNotFoundError as exc:
+                raise StoreError('state') from exc
+            if (len(body) != PAGE_SIZE
+                    or hashlib.sha256(body).hexdigest() != digest):
+                raise StoreError('state')
+            try:
+                _mirror_store_page(pages_dir, page, body, digest)
+            except OSError:
+                pass
+        receive(offer, page, body)
+    return offer
+
+
+def mirror_stage(backup, offer, page, data):
+    """Validate and durably stage one target difference page on the standby.
+
+    Wrong-length or wrong-hash bodies, pages outside the target's difference
+    set and unknown offers raise ``StoreError('mirror_integrity')``.  Staging
+    the same page with identical bytes repeatedly succeeds.  Staging never
+    changes the generation that ``read(backup, None, ...)`` sees.
+    """
+    backup = _root(backup)
+    start_gen, target_gen, start_digests, target_digests = _mirror_offer_parts(offer)
+    if isinstance(page, bool) or not isinstance(page, int) or not 0 <= page < PAGE_COUNT:
+        raise StoreError('mirror_integrity')
+    if isinstance(data, (bytes, bytearray, memoryview)):
+        data = bytes(data)
+    else:
+        raise StoreError('mirror_integrity')
+    if len(data) != PAGE_SIZE:
+        raise StoreError('mirror_integrity')
+    digest = hashlib.sha256(data).hexdigest()
+    if start_digests[page] == target_digests[page] or digest != target_digests[page]:
+        raise StoreError('mirror_integrity')
+
+    _ensure_initialized(backup)
+    key = _mirror_offer_key(start_gen, target_gen, start_digests, target_digests)
+    with _locked(backup, _LOCK):
+        stage_dir = _mirror_stage_dir(backup, key)
+        os.makedirs(stage_dir, exist_ok=True)
+        page_path = os.path.join(stage_dir, f'page_{page}')
+        if os.path.exists(page_path):
+            with open(page_path, 'rb') as handle:
+                existing = handle.read()
+            if hashlib.sha256(existing).hexdigest() != digest:
+                raise StoreError('mirror_integrity')
+            return digest
+        tmp_path = page_path + '.tmp'
+        with open(tmp_path, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, page_path)
+        _fsync_dir(stage_dir)
+    return digest
+
+
+def mirror_promote(backup, offer):
+    """Take the standby over to the offer's target generation.
+
+    The standby's current generation and its complete start-page digest tuple
+    must match the offer's start identity (otherwise ``stale``), and every page
+    that differs between start and target must be present as a valid staged
+    body (otherwise ``incomplete``).  Rejections and staging itself leave the
+    readable start generation untouched.  On success the target code is
+    returned and the standby store alone can read the whole target image,
+    including pages inherited from the start generation.
+    """
+    backup = _root(backup)
+    start_gen, target_gen, start_digests, target_digests = _mirror_offer_parts(offer)
+    _ensure_initialized(backup)
+    key = _mirror_offer_key(start_gen, target_gen, start_digests, target_digests)
+    with _locked(backup, _LOCK):
+        _recover(backup)
+        meta = _load_meta(backup)
+        if meta['current'] != start_gen:
+            raise StoreError('stale')
+        held_start = meta['generations'].get(str(start_gen))
+        if held_start is None or list(held_start) != start_digests:
+            raise StoreError('stale')
+
+        diff_pages = [page for page in range(PAGE_COUNT)
+                      if start_digests[page] != target_digests[page]]
+        stage_dir = _mirror_stage_dir(backup, key)
+        bodies = {}
+        for page in diff_pages:
+            page_path = os.path.join(stage_dir, f'page_{page}')
+            try:
+                with open(page_path, 'rb') as handle:
+                    body = handle.read()
+            except FileNotFoundError as exc:
+                raise StoreError('incomplete') from exc
+            if (len(body) != PAGE_SIZE
+                    or hashlib.sha256(body).hexdigest() != target_digests[page]):
+                raise StoreError('incomplete')
+            bodies[page] = body
+
+        # Every difference page is valid and durable: materialize the target
+        # generation inside the standby's own content-addressed store.
+        for body in bodies.values():
+            _write_page(backup, body)
+        meta['current'] = target_gen
+        meta['generations'][str(target_gen)] = list(target_digests)
+        pinned = meta.get('pinned')
+        keep_generations = {str(target_gen)}
+        if pinned is not None:
+            keep_generations.add(str(pinned['generation']))
+        for generation in list(meta['generations']):
+            if generation not in keep_generations:
+                del meta['generations'][generation]
+        _save_meta(backup, meta)
+
+        # The staged copies have been consumed into the store; release the
+        # mirror-private staging area for this offer.
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        _gc(backup, meta)
+        _fsync_dir(backup)
+    return target_gen
