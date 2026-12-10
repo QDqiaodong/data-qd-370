@@ -17,6 +17,12 @@ independent dossier and one table of 1..128 byte intervals; receipts sampled
 from up to two generations back are classified stale/pass/mismatch against the
 change history and current bytes, and allocation matches every check to a
 distinct witnessing station.
+
+It also supports offline workstation edits for offline synthetic base images
+(``edit_open``/``edit_commit``/``edit_close``): two stations draft and sample
+disjoint regions of one generation, and a commit merges its adjusted bytes onto
+the generation current when the edit takes effect while refusing any adjustment
+that depends on calibration bytes changed since sampling.
 """
 import contextlib
 import fcntl
@@ -50,6 +56,16 @@ MIRROR_SPOOL_PAGES = 'pages'
 MIRROR_STAGING = 'staging'
 MIRROR_MAX_UNION_PAGES = 64
 MIRROR_SPOOL_LIMIT = 320 * 1024   # logical bytes of every file in the spool
+
+# Offline workstation edit constants.
+EDIT_DIR = 'edit'                 # per-work-directory ledger, inside the work dir
+EDIT_LEDGER = 'ledger.json'
+EDIT_MAX_CREDENTIALS = 2          # live (unclosed) drafts per root
+EDIT_MAX_REGIONS = 16
+EDIT_MAX_REGION_BYTES = 4096
+EDIT_MAX_TOUCHED_PAGES = 8
+EDIT_WORK_LIMIT = 192 * 1024      # total logical bytes across both work dirs
+EDIT_MAGIC = 'HIEDIT1'
 
 # Bounded bad-page repair constants.
 REPAIR_STATE = 'state.json'       # binding + confirmed damage, inside reserve
@@ -2020,3 +2036,542 @@ def _qual_note_publish(root, old_hashes, new_generation, new_hashes):
     except Exception:
         # Never let qualification tracking perturb the main publish result.
         pass
+
+
+
+
+# ---------------------------------------------------------------------------
+# Offline workstation edits
+#
+# Two stations adjust different fields of one offline base image from readings
+# of the same generation.  After the first revision commits, a plain
+# ``publish`` from the second station sees ``stale`` even though its bytes are
+# disjoint.  ``edit_open`` claims and samples a draft, ``edit_commit`` merges
+# the draft's adjusted bytes onto whatever generation is current when the edit
+# takes effect (so a concurrent same-page edit survives), and ``edit_close``
+# releases the draft.  A draft whose read-only dependency moved, or whose own
+# adjusted byte moved away from both its sample and the submitted value since
+# sampling, is refused with ``conflict`` so no adjustment derived from changed
+# calibration readings is ever applied.
+#
+# The samples live in the station's own work directory; the root keeps only a
+# small credential record and replay receipt in ``metadata.json``.  That keeps
+# the credential usable after a station restart independently of the
+# quality-control pin, and lets a retried commit after an aborted reply return
+# the original result code even after later publishes.
+# ---------------------------------------------------------------------------
+
+def _edit_ledger_path(work):
+    return os.path.join(os.fspath(work), EDIT_DIR, EDIT_LEDGER)
+
+
+def _edit_read_ledger(work):
+    """Return a work directory's draft ledger, or None when unreadable."""
+    try:
+        with open(_edit_ledger_path(work), encoding='utf-8') as handle:
+            ledger = json.load(handle)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(ledger, dict) or ledger.get('magic') != EDIT_MAGIC:
+        return None
+    if not isinstance(ledger.get('root'), str):
+        return None
+    return ledger
+
+
+def _edit_write_ledger(work, ledger):
+    """Atomically replace a work directory's ledger file and fsync its dir."""
+    path = _edit_ledger_path(work)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as handle:
+        json.dump(ledger, handle, separators=(',', ':'))
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    _fsync_dir(os.path.dirname(path))
+
+
+@contextlib.contextmanager
+def _edit_work_lock(work):
+    """Exclusive lock serialising every request on one work directory."""
+    directory = os.fspath(work)
+    lock_dir = os.path.join(directory, EDIT_DIR)
+    os.makedirs(lock_dir, exist_ok=True)
+    fd = os.open(os.path.join(lock_dir, 'lock'), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        stale = _edit_ledger_path(work) + '.tmp'
+        if os.path.exists(stale):
+            os.unlink(stale)
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _edit_usable_work(work):
+    """Validate the caller-owned per-draft work directory path."""
+    if isinstance(work, (bytes, bytearray, memoryview)):
+        raise StoreError('state')
+    try:
+        path = os.fspath(work)
+    except TypeError as exc:
+        raise StoreError('state') from exc
+    if not path:
+        raise StoreError('state')
+    if os.path.exists(path):
+        if not os.path.isdir(path):
+            raise StoreError('state')
+        if not os.access(path, os.W_OK | os.X_OK):
+            raise StoreError('state')
+        return path
+    try:
+        os.makedirs(path, exist_ok=True)
+    except OSError as exc:
+        raise StoreError('state') from exc
+    if not os.access(path, os.W_OK | os.X_OK):
+        raise StoreError('state')
+    return path
+
+
+def _edit_validate_regions(regions):
+    """Validate the draft regions; return ``(normalized, touched_pages)``."""
+    if isinstance(regions, (str, bytes)):
+        raise StoreError('range')
+    try:
+        items = list(regions)
+    except TypeError as exc:
+        raise StoreError('range') from exc
+    if not 1 <= len(items) <= EDIT_MAX_REGIONS:
+        raise StoreError('range')
+    normalized = []
+    covered = set()
+    touched = set()
+    writable_seen = False
+    for item in items:
+        if not isinstance(item, (tuple, list)) or len(item) != 3:
+            raise StoreError('range')
+        start, size, writable = item
+        if isinstance(start, bool) or not isinstance(start, int):
+            raise StoreError('range')
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise StoreError('range')
+        if not isinstance(writable, bool):
+            raise StoreError('range')
+        if not 1 <= size <= EDIT_MAX_REGION_BYTES:
+            raise StoreError('range')
+        if start < IMAGE_START or start + size > IMAGE_END:
+            raise StoreError('range')
+        span = range(start, start + size)
+        if covered.intersection(span):
+            raise StoreError('range')
+        covered.update(span)
+        first = start // PAGE_SIZE
+        last = (start + size - 1) // PAGE_SIZE
+        touched.update(range(first, last + 1))
+        writable_seen = writable_seen or writable
+        normalized.append((start, size, writable))
+    if len(touched) > EDIT_MAX_TOUCHED_PAGES or not writable_seen:
+        raise StoreError('range')
+    return tuple(normalized), frozenset(touched)
+
+
+def _edit_sample(root, hashes, start, size):
+    """Read the exact bytes of one interval from a generation."""
+    return _qual_interval_bytes(root, hashes, start, size)
+
+
+def _edit_credentials(meta):
+    creds = meta.get('edit_credentials')
+    if not isinstance(creds, dict):
+        creds = {}
+        meta['edit_credentials'] = creds
+    return creds
+
+
+def _edit_receipts(meta):
+    receipts = meta.get('edit_receipts')
+    if not isinstance(receipts, dict):
+        receipts = {}
+        meta['edit_receipts'] = receipts
+    return receipts
+
+
+def _edit_prune(meta, root):
+    """Forget credentials whose work ledger is gone, foreign or closed.
+
+    A credential is live exactly while its work directory still holds a ledger
+    naming the same token and root; a deleted work directory frees its capacity
+    slot on the next entry point, and its replay receipt goes with it.  Returns
+    whether ``meta`` changed.
+    """
+    creds = meta.get('edit_credentials')
+    if not isinstance(creds, dict):
+        return False
+    receipts = meta.get('edit_receipts')
+    dirty = False
+    root_abs = os.path.abspath(root)
+    for token in list(creds):
+        entry = creds[token]
+        work = entry.get('work') if isinstance(entry, dict) else None
+        ledger = _edit_read_ledger(work) if isinstance(work, str) else None
+        alive = (ledger is not None
+                 and str(ledger.get('token')) == str(token)
+                 and ledger.get('root') == root_abs
+                 and ledger.get('closed') is not True)
+        if not alive:
+            del creds[token]
+            if isinstance(receipts, dict):
+                receipts.pop(str(token), None)
+            dirty = True
+    if dirty:
+        if not creds:
+            meta.pop('edit_credentials', None)
+        if isinstance(receipts, dict) and not receipts:
+            meta.pop('edit_receipts', None)
+    return dirty
+
+
+def _edit_credential(meta, token):
+    creds = meta.get('edit_credentials')
+    if not isinstance(creds, dict):
+        return None
+    entry = creds.get(str(token))
+    if isinstance(entry, dict) and isinstance(entry.get('work'), str):
+        return entry
+    return None
+
+
+def edit_open(root, work, expected, regions):
+    """Open a draft against the current generation and sample its regions.
+
+    ``work`` is a per-draft empty directory owned by the calling station; a
+    missing or unusable one raises ``state``.  ``expected`` must equal the
+    root's current generation, else ``stale``.  ``regions`` are 1..16
+    non-overlapping ``(start, size, writable)`` items, 1..4096 bytes each, fully
+    inside the image, touching at most eight pages and with at least one
+    writable item; anything else raises ``range``.  A third live, unclosed
+    credential raises ``capacity``.  Returns ``(token, samples)`` with the
+    sampled byte tuple of each region in input order.  The credential and its
+    samples survive a station restart and are independent of the
+    quality-control pin.
+    """
+    root = _root(root)
+    work = _edit_usable_work(work)
+    normalized, _touched = _edit_validate_regions(regions)
+    _ensure_initialized(root)
+    with _locked(root, _LOCK):
+        _recover(root)
+        meta = _load_meta(root)
+        if _edit_prune(meta, root):
+            _save_meta(root, meta)
+        # A commit killed between persisting page bodies and replacing the
+        # metadata leaves orphaned blobs; sweep them on this reopen.
+        _gc(root, meta)
+        if expected != meta['current']:
+            raise StoreError('stale')
+        creds = _edit_credentials(meta)
+        if len(creds) >= EDIT_MAX_CREDENTIALS:
+            raise StoreError('capacity')
+
+        try:
+            names = os.listdir(work)
+        except OSError as exc:
+            raise StoreError('state') from exc
+        foreign = [name for name in names if name != EDIT_DIR]
+        if foreign:
+            raise StoreError('state')
+        if EDIT_DIR in names:
+            # A ledger still owned by a live credential must not be trampled;
+            # the directory is otherwise a scratch pad whose stale ledger from
+            # a closed or replaced draft is discarded for the new one.
+            existing = _edit_read_ledger(work)
+            if (existing is not None
+                    and str(existing.get('token')) in creds):
+                raise StoreError('state')
+            try:
+                shutil.rmtree(os.path.join(work, EDIT_DIR), ignore_errors=True)
+            except OSError as exc:
+                raise StoreError('state') from exc
+
+        hashes = meta['generations'][str(meta['current'])]
+        samples = tuple(_edit_sample(root, hashes, start, size)
+                        for start, size, _writable in normalized)
+        token = secrets.token_hex(16)
+        ledger = {
+            'magic': EDIT_MAGIC,
+            'root': os.path.abspath(root),
+            'token': token,
+            'generation': meta['current'],
+            'regions': [[start, size, writable]
+                        for start, size, writable in normalized],
+            'samples': [sample.hex() for sample in samples],
+        }
+        with _edit_work_lock(work):
+            _edit_write_ledger(work, ledger)
+        creds[token] = {'work': os.path.abspath(work),
+                        'root': os.path.abspath(root),
+                        'generation': meta['current']}
+        _save_meta(root, meta)
+    return token, samples
+
+
+def _edit_validate_updates(normalized, updates):
+    """Validate the full-length new bytes of every writable region."""
+    writable = [index for index, item in enumerate(normalized) if item[2]]
+    if isinstance(updates, (str, bytes)):
+        raise StoreError('range')
+    try:
+        items = list(updates)
+    except TypeError as exc:
+        raise StoreError('range') from exc
+    if len(items) != len(writable):
+        raise StoreError('range')
+    result = []
+    for index, item in zip(writable, items):
+        size = normalized[index][1]
+        if isinstance(item, (bytes, bytearray, memoryview)):
+            data = bytes(item)
+        else:
+            raise StoreError('range')
+        if len(data) != size:
+            raise StoreError('range')
+        result.append(data)
+    return result
+
+
+def _edit_updates_hash(validated):
+    payload = json.dumps([data.hex() for data in validated],
+                         separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _edit_load_draft(root, meta, token):
+    """Return ``(entry, work, normalized, samples)`` or raise ``reference``."""
+    entry = _edit_credential(meta, token)
+    if entry is None:
+        raise StoreError('reference')
+    work = entry['work']
+    ledger = _edit_read_ledger(work)
+    if (ledger is None or str(ledger.get('token')) != str(token)
+            or ledger.get('root') != entry.get('root')
+            or ledger.get('closed') is True):
+        raise StoreError('reference')
+    try:
+        normalized = tuple((int(start), int(size), bool(writable))
+                           for start, size, writable in ledger['regions'])
+        samples = tuple(bytes.fromhex(value) for value in ledger['samples'])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise StoreError('state') from exc
+    if len(samples) != len(normalized):
+        raise StoreError('state')
+    return entry, work, normalized, samples
+
+
+def _edit_merge(root, hashes, normalized, samples, validated):
+    """Merge the draft onto ``hashes``; return ``(changed, pages)``.
+
+    ``pages`` maps each touched page index to its new complete body.  Only
+    offsets whose submitted byte differs from the region's sample are this
+    draft's adjustment; every other offset keeps the current byte.  Raises
+    ``conflict`` when a read-only interval no longer equals its sample or an
+    adjusted offset currently holds neither the sampled nor the submitted
+    byte.
+    """
+    conflict = False
+    pages = {}
+    writable = [(index, item) for index, item in enumerate(normalized)
+                if item[2]]
+    for (index, (start, size, _writable)), update in zip(writable, validated):
+        sample = samples[index]
+        current = _edit_sample(root, hashes, start, size)
+        for offset in range(size):
+            proposed = update[offset:offset + 1]
+            sampled = sample[offset:offset + 1]
+            if proposed == sampled:
+                continue  # not this draft's adjustment: keep current value
+            live = current[offset:offset + 1]
+            if live == sampled:
+                target = proposed[0]
+            elif live == proposed:
+                continue  # another station already wrote the same byte
+            else:
+                conflict = True
+                continue
+            address = start + offset
+            page = address // PAGE_SIZE
+            body = pages.get(page)
+            if body is None:
+                body = bytearray(_edit_page_body(root, hashes[page]))
+                pages[page] = body
+            body[address - page * PAGE_SIZE] = target
+    for index, (start, size, writable) in enumerate(normalized):
+        if writable:
+            continue
+        if _edit_sample(root, hashes, start, size) != samples[index]:
+            conflict = True
+    if conflict:
+        raise StoreError('conflict')
+    return bool(pages), pages
+
+
+def _edit_page_body(root, digest):
+    with open(_page_path(root, digest), 'rb') as handle:
+        return handle.read()
+
+
+def _edit_commit_locked(root, meta, token, validated, updates_hash):
+    """Decide and durably commit one draft with the store lock held."""
+    receipts = _edit_receipts(meta)
+    receipt = receipts.get(str(token))
+    if isinstance(receipt, dict):
+        if receipt.get('hash') == updates_hash:
+            return int(receipt['generation'])
+        raise StoreError('request')
+    entry, work, normalized, samples = _edit_load_draft(root, meta, token)
+
+    current = meta['current']
+    hashes = meta['generations'][str(current)]
+    changed, pages = _edit_merge(root, hashes, normalized, samples, validated)
+
+    if not changed:
+        receipts[str(token)] = {'hash': updates_hash, 'generation': current}
+        _save_meta(root, meta)
+        return current
+
+    candidate = list(hashes)
+    for page, body in pages.items():
+        candidate[page] = hashlib.sha256(bytes(body)).hexdigest()
+    pinned = meta.get('pinned')
+    if pinned is not None:
+        slots = len(set(candidate) | set(meta['generations'][str(pinned['generation'])]))
+    else:
+        slots = len(set(candidate))
+    if slots > MAX_PAGE_SLOTS:
+        raise StoreError('capacity')
+    # Capacity passed: persist the new bodies, then commit atomically.
+    for page, body in pages.items():
+        _write_page(root, bytes(body))
+
+    new_generation = current + 1
+    meta['generations'][str(new_generation)] = candidate
+    meta['current'] = new_generation
+    keep = {str(new_generation)}
+    if pinned is not None:
+        keep.add(str(pinned['generation']))
+    for generation in list(meta['generations']):
+        if generation not in keep:
+            del meta['generations'][generation]
+    receipts[str(token)] = {'hash': updates_hash, 'generation': new_generation}
+    _save_meta(root, meta)
+    _qual_note_publish(root, list(hashes), new_generation, candidate)
+    _gc(root, meta)
+    _repair_reconcile(root, meta)
+    return new_generation
+
+
+def edit_commit(root, token, updates, at_gate):
+    """Commit one draft onto the generation current when the edit takes effect.
+
+    ``updates`` gives the full-length new bytes of every writable region, in
+    sampled order.  Only offsets differing from the region's original sample
+    are this draft's adjustment and every other byte keeps the current value.
+    Against the generation current after the handoff, a read-only interval
+    that differs from its sample, or an adjusted offset holding neither its
+    sample nor the submitted byte, rejects the whole draft with ``conflict``
+    and keeps it for a retry.
+
+    For a legal uncommitted draft ``at_gate()`` runs exactly once after
+    validation and before the final judgement, with no main lock held, so plain
+    publishes, reads and the other workstation's edits may complete meanwhile.
+    An exception there, or a kill before the edit takes effect, leaves no
+    committed result.  A committed draft replays its original result code for
+    the same updates and raises ``request`` for different updates, without
+    re-entering the gate, even after the process died before replying and later
+    publishes advanced the store.  Malformed intervals or updates raise
+    ``range``; an unknown or closed credential raises ``reference``.
+    """
+    root = _root(root)
+    token = str(token)
+    _ensure_initialized(root)
+
+    # Pre-flight: resolve the credential and validate the request before the
+    # handoff.  A replay is answered here and never enters the gate.
+    with _locked(root, _LOCK):
+        _recover(root)
+        meta = _load_meta(root)
+        if _edit_prune(meta, root):
+            _save_meta(root, meta)
+        # Reclaim page blobs an aborted edit commit wrote but never committed;
+        # holding the main lock excludes any live plain publisher's blob write.
+        _gc(root, meta)
+        entry, work, normalized, samples = _edit_load_draft(root, meta, token)
+        validated = _edit_validate_updates(normalized, updates)
+        updates_hash = _edit_updates_hash(validated)
+        receipt = _edit_receipts(meta).get(str(token))
+        if isinstance(receipt, dict):
+            if receipt.get('hash') == updates_hash:
+                return int(receipt['generation'])
+            raise StoreError('request')
+
+    at_gate()
+
+    txn_fd = os.open(os.path.join(root, _TXN_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    lock_fd = os.open(os.path.join(root, _LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(txn_fd, fcntl.LOCK_EX)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        _recover(root)
+        meta = _load_meta(root)
+        if _edit_prune(meta, root):
+            _save_meta(root, meta)
+        entry, work, normalized, samples = _edit_load_draft(root, meta, token)
+        if _edit_validate_updates(normalized, updates) != validated:
+            raise StoreError('request')
+        return _edit_commit_locked(root, meta, token, validated, updates_hash)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+        fcntl.flock(txn_fd, fcntl.LOCK_UN)
+        os.close(txn_fd)
+
+
+def edit_close(root, token):
+    """Close one draft credential and release its work material.
+
+    Removes the credential, its replay receipt and the work directory's edit
+    ledger (region table and samples).  An unknown or already closed
+    credential raises ``reference``.
+    """
+    root = _root(root)
+    token = str(token)
+    _ensure_initialized(root)
+    with _locked(root, _LOCK):
+        _recover(root)
+        meta = _load_meta(root)
+        if _edit_prune(meta, root):
+            _save_meta(root, meta)
+        entry = _edit_credential(meta, token)
+        if entry is None:
+            raise StoreError('reference')
+        work = entry['work']
+        ledger = _edit_read_ledger(work)
+        if (ledger is None or str(ledger.get('token')) != str(token)
+                or ledger.get('root') != entry.get('root')
+                or ledger.get('closed') is True):
+            raise StoreError('reference')
+        with _edit_work_lock(work):
+            # Release the draft's work material: the ledger holding the region
+            # table and samples is deleted, freeing the scratch pad for reuse.
+            shutil.rmtree(os.path.join(work, EDIT_DIR), ignore_errors=True)
+        del meta['edit_credentials'][token]
+        receipts = meta.get('edit_receipts')
+        if isinstance(receipts, dict):
+            receipts.pop(token, None)
+            if not receipts:
+                meta.pop('edit_receipts', None)
+        if not meta.get('edit_credentials'):
+            meta.pop('edit_credentials', None)
+        _save_meta(root, meta)
+    return None

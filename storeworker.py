@@ -140,6 +140,36 @@ def main():
                 generation = hex_image.publish(
                     root, command['expected'], source, at_gate)
             result = {'generation': generation}
+        elif op == 'edit_open':
+            token, samples = hex_image.edit_open(
+                root, command['work'], command['expected'],
+                command['regions'])
+            result = {'token': token,
+                      'samples': [sample.hex() for sample in samples]}
+        elif op == 'edit_commit':
+            gate = command.get('gate')
+
+            def edit_gate():
+                if gate is None:
+                    return
+                with open(gate['reached'], 'w', encoding='utf-8') as handle:
+                    handle.write('1')
+                deadline = time.monotonic() + 60
+                while not os.path.exists(gate['release']):
+                    if time.monotonic() > deadline:
+                        raise RuntimeError('gate timeout')
+                    time.sleep(0.02)
+
+            updates = [bytes.fromhex(item) for item in command['updates']]
+            generation = hex_image.edit_commit(
+                root, command['token'], updates, edit_gate)
+            result = {'generation': generation}
+        elif op == 'edit_close':
+            hex_image.edit_close(root, command['token'])
+            result = {'ok': True}
+        elif op == 'work_size':
+            sizes = [directory_size(path) for path in command['works']]
+            result = {'sizes': sizes, 'total': sum(sizes)}
         else:
             raise ValueError(f'unknown op {op}')
     except Exception as exc:  # report any failure back to the parent
