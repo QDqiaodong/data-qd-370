@@ -23,6 +23,13 @@ It also supports offline workstation edits for offline synthetic base images
 disjoint regions of one generation, and a commit merges its adjusted bytes onto
 the generation current when the edit takes effect while refusing any adjustment
 that depends on calibration bytes changed since sampling.
+
+It also provides a reopenable, out-of-order readback capture log
+(``capture_open``/``capture_write``/``capture_resolve``/``capture_poll``/
+``capture_ack``): a dedicated journal freezes the SHA-256 identities of the pages
+arranged at opening, stages one private sample behind a readiness callback,
+publishes a contiguous prefix for reviewers, and reclaims acknowledged
+page bodies while retaining replay/conflict identities.
 """
 import contextlib
 import fcntl
@@ -2575,3 +2582,545 @@ def edit_close(root, token):
             meta.pop('edit_credentials', None)
         _save_meta(root, meta)
     return None
+
+
+# ---------------------------------------------------------------------------
+# Out-of-order readback capture log
+#
+# A sampling station arranges 1..128 complete page readbacks in sampling order
+# and sends them to one dedicated journal, possibly out of sequence.  Opening
+# captures the SHA-256 identity of each page in the generation current at that
+# moment; those digests are the frozen comparison even if the base image is
+# later revised or its old blobs are garbage-collected.  The journal never uses
+# the quality-control pin.
+#
+# A write first persists its complete body and a private pending record, then
+# invokes ``at_ready`` without the journal lock.  A normal callback publishes
+# the record; a kill or callback exception leaves the pending body invisible.
+# The sampling station can later call ``capture_resolve`` in a reopened process
+# without resending bytes.  Reviewers poll only a contiguous public prefix and
+# acknowledge that prefix; acknowledged bodies are reclaimed while every
+# sequence's hash identity remains for idempotent replay and conflict checks.
+#
+# At most the 64 sequence numbers in the sliding window after the confirmed
+# prefix can have bodies on disk, so the 64 * 4096-byte body ceiling plus the
+# compact identity state stays within the 288 KiB journal limit.  Poll reads
+# bodies only for pages whose stored hash differs from the frozen reference.
+# ---------------------------------------------------------------------------
+
+CAPTURE_MAGIC = 'HICAPJ1'
+CAPTURE_STATE_NAME = 'capture-state.json'
+CAPTURE_LOCK_NAME = 'capture.lock'
+CAPTURE_BODIES_DIR = 'bodies'
+CAPTURE_MAX_PAGES = 128
+CAPTURE_WINDOW = 64
+CAPTURE_MAX_LIMIT = 64
+CAPTURE_JOURNAL_LIMIT = 288 * 1024
+_CAPTURE_PENDING = 0
+_CAPTURE_PUBLIC = 1
+
+
+def _capture_journal_path(journal):
+    """Normalize a journal path and reject non-path-like values as state."""
+    try:
+        path = os.fspath(journal)
+    except TypeError as exc:
+        raise StoreError('state') from exc
+    if isinstance(path, bytes):
+        try:
+            path = os.fsdecode(path)
+        except UnicodeDecodeError as exc:
+            raise StoreError('state') from exc
+    if not isinstance(path, str) or not path:
+        raise StoreError('state')
+    return path
+
+
+def _capture_check_int(value, minimum, maximum):
+    """Validate a non-bool integer parameter in an inclusive range."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise StoreError('range')
+    if value < minimum or value > maximum:
+        raise StoreError('range')
+    return value
+
+
+def _capture_validate_pages(pages):
+    """Validate the ordered 1..128 page-number arrangement."""
+    if isinstance(pages, (str, bytes, bytearray, memoryview)):
+        raise StoreError('range')
+    try:
+        items = list(pages)
+    except TypeError as exc:
+        raise StoreError('range') from exc
+    if not 1 <= len(items) <= CAPTURE_MAX_PAGES:
+        raise StoreError('range')
+    normalized = []
+    for page in items:
+        if (isinstance(page, bool) or not isinstance(page, int)
+                or not 0 <= page < PAGE_COUNT):
+            raise StoreError('range')
+        normalized.append(page)
+    return tuple(normalized)
+
+
+def _capture_normalize_data(data):
+    """Accept bytes-like complete pages and reject anything else."""
+    if isinstance(data, memoryview):
+        try:
+            data = data.tobytes()
+        except (ValueError, TypeError) as exc:
+            raise StoreError('range') from exc
+    elif isinstance(data, bytearray):
+        data = bytes(data)
+    elif not isinstance(data, bytes):
+        raise StoreError('range')
+    if len(data) != PAGE_SIZE:
+        raise StoreError('range')
+    return data
+
+
+def _capture_ensure_directory(path, create):
+    try:
+        if create:
+            os.makedirs(path, exist_ok=True)
+    except OSError as exc:
+        raise StoreError('state') from exc
+    if not os.path.isdir(path):
+        raise StoreError('state')
+    if not os.access(path, os.R_OK | os.W_OK | os.X_OK):
+        raise StoreError('state')
+
+
+@contextlib.contextmanager
+def _capture_lock(journal, create_directory=False):
+    """Exclusive cross-process lock for all journal state transitions."""
+    path = _capture_journal_path(journal)
+    _capture_ensure_directory(path, create_directory)
+    lock_path = os.path.join(path, CAPTURE_LOCK_NAME)
+    try:
+        fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    except OSError as exc:
+        raise StoreError('state') from exc
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _capture_state_path(journal):
+    return os.path.join(_capture_journal_path(journal), CAPTURE_STATE_NAME)
+
+
+def _capture_bodies_dir(journal):
+    return os.path.join(_capture_journal_path(journal), CAPTURE_BODIES_DIR)
+
+
+def _capture_body_path(journal, seq):
+    return os.path.join(_capture_bodies_dir(journal), f'{seq}.page')
+
+
+def _capture_save_state(journal, state):
+    """Atomically replace the compact journal state and fsync the directory."""
+    path = _capture_journal_path(journal)
+    destination = os.path.join(path, CAPTURE_STATE_NAME)
+    temporary = destination + '.tmp'
+    try:
+        with open(temporary, 'w', encoding='utf-8') as handle:
+            json.dump(state, handle, separators=(',', ':'), sort_keys=True)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, destination)
+        _fsync_dir(path)
+    except (OSError, TypeError, ValueError) as exc:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise StoreError('state') from exc
+
+
+def _capture_load_state(journal):
+    """Load and minimally validate the durable capture journal state."""
+    path = _capture_journal_path(journal)
+    try:
+        with open(os.path.join(path, CAPTURE_STATE_NAME), 'rb') as handle:
+            raw = handle.read()
+        state = json.loads(raw)
+    except (FileNotFoundError, OSError, UnicodeDecodeError, ValueError) as exc:
+        raise StoreError('state') from exc
+    if not isinstance(state, dict) or state.get('magic') != CAPTURE_MAGIC:
+        raise StoreError('state')
+    pages = state.get('pages')
+    refs = state.get('refs')
+    records = state.get('records')
+    confirmed = state.get('confirmed')
+    pending = state.get('pending')
+    if not isinstance(pages, list) or not 1 <= len(pages) <= CAPTURE_MAX_PAGES:
+        raise StoreError('state')
+    if (not isinstance(refs, list) or len(refs) != len(pages)
+            or any(not isinstance(digest, str) or len(digest) != 64
+                   for digest in refs)):
+        raise StoreError('state')
+    if (not isinstance(records, list) or len(records) != len(pages)):
+        raise StoreError('state')
+    for record in records:
+        if record is None:
+            continue
+        if (not isinstance(record, list) or len(record) != 2
+                or not isinstance(record[0], str) or len(record[0]) != 64
+                or record[1] not in (_CAPTURE_PENDING, _CAPTURE_PUBLIC)):
+            raise StoreError('state')
+    if (isinstance(confirmed, bool) or not isinstance(confirmed, int)
+            or not 0 <= confirmed <= len(pages)):
+        raise StoreError('state')
+    if pending is not None and (
+            isinstance(pending, bool) or not isinstance(pending, int)
+            or not 1 <= pending <= len(pages)):
+        raise StoreError('state')
+    return state
+
+
+def _capture_unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        raise StoreError('state') from exc
+
+
+def _capture_reclaim_confirmed(journal, state):
+    """Delete bodies already covered by the durable confirmed prefix."""
+    for seq in range(1, int(state['confirmed']) + 1):
+        _capture_unlink_quiet(_capture_body_path(journal, seq))
+    with contextlib.suppress(OSError):
+        _fsync_dir(_capture_bodies_dir(journal))
+
+
+def _capture_recover(journal, state):
+    """Remove crash temps and orphan bodies after a process abort.
+
+    The caller holds the journal lock, so a live writer's atomic temp or a
+    pending record's body is never mistaken for garbage.
+    """
+    path = _capture_journal_path(journal)
+    bodies_dir = _capture_bodies_dir(journal)
+    for directory in (path, bodies_dir):
+        try:
+            names = os.listdir(directory)
+        except FileNotFoundError:
+            continue
+        for name in names:
+            if name.endswith('.tmp'):
+                _capture_unlink_quiet(os.path.join(directory, name))
+
+    _capture_reclaim_confirmed(journal, state)
+
+    try:
+        names = os.listdir(bodies_dir)
+    except FileNotFoundError:
+        return
+    live_sequences = set()
+    for seq, record in enumerate(state.get('records', ()), start=1):
+        if record is not None:
+            live_sequences.add(seq)
+    for name in names:
+        if not name.endswith('.page'):
+            continue
+        stem = name[:-len('.page')]
+        if not stem.isdigit():
+            _capture_unlink_quiet(os.path.join(bodies_dir, name))
+            continue
+        seq = int(stem)
+        if seq not in live_sequences:
+            _capture_unlink_quiet(os.path.join(bodies_dir, name))
+    with contextlib.suppress(OSError):
+        _fsync_dir(bodies_dir)
+
+
+def _capture_write_body(journal, seq, data, digest):
+    """Persist one complete page body atomically; its name is sequence-based."""
+    body_path = _capture_body_path(journal, seq)
+    temporary = body_path + '.tmp'
+    try:
+        with open(temporary, 'wb') as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, body_path)
+        _fsync_dir(_capture_bodies_dir(journal))
+    except OSError as exc:
+        with contextlib.suppress(OSError):
+            os.unlink(temporary)
+        raise StoreError('state') from exc
+    if hashlib.sha256(data).hexdigest() != digest:
+        # The digest was computed by the caller; this is a defensive check.
+        raise StoreError('state')
+
+
+def _capture_reference_digests(root, expected, pages):
+    """Freeze the page identities of the expected current generation."""
+    root_path = _root(root)
+    _ensure_initialized(root_path)
+    with _locked(root_path, _LOCK):
+        _recover(root_path)
+        meta = _load_meta(root_path)
+        if expected != meta.get('current'):
+            raise StoreError('stale')
+        hashes = meta['generations'][str(meta['current'])]
+        cache = {}
+        references = []
+        for page in pages:
+            digest = hashes[page]
+            if page not in cache:
+                body = _page_body(root_path, digest)
+                if (body is None or len(body) != PAGE_SIZE
+                        or hashlib.sha256(body).hexdigest() != digest):
+                    raise StoreError('state')
+                cache[page] = digest
+            references.append(cache[page])
+    return references
+
+
+def capture_open(root, journal, expected, pages):
+    """Open one durable readback capture journal against the current generation.
+
+    ``pages`` is the sampling-order arrangement of 1..128 page numbers in
+    0..255; sequence numbers are 1-based positions in that tuple.  ``expected``
+    must equal the root's current generation.  The journal must be a dedicated
+    empty directory (a missing directory is created).  A second open of the same
+    journal raises ``StoreError('state')``.  Returns ``None`` on success and
+    raises ``StoreError('stale')`` for an expired expectation.
+    """
+    pages = _capture_validate_pages(pages)
+    if isinstance(expected, bool) or not isinstance(expected, int) or expected <= 0:
+        raise StoreError('range')
+    journal_path = _capture_journal_path(journal)
+
+    with _capture_lock(journal_path, create_directory=True):
+        state_path = _capture_state_path(journal_path)
+        if os.path.exists(state_path):
+            raise StoreError('state')
+        # A crash during the first atomic state write may leave only its temp.
+        _capture_unlink_quiet(state_path + '.tmp')
+        try:
+            entries = os.listdir(journal_path)
+        except OSError as exc:
+            raise StoreError('state') from exc
+        if any(name != CAPTURE_LOCK_NAME for name in entries):
+            raise StoreError('state')
+
+        references = _capture_reference_digests(root, expected, pages)
+        os.makedirs(_capture_bodies_dir(journal_path), exist_ok=True)
+        state = {
+            'magic': CAPTURE_MAGIC,
+            'root': os.path.abspath(_root(root)),
+            'pages': list(pages),
+            'refs': references,
+            'confirmed': 0,
+            'pending': None,
+            'records': [None] * len(pages),
+        }
+        _capture_save_state(journal_path, state)
+    return None
+
+
+def capture_write(journal, seq, data, at_ready):
+    """Stage one complete readback and publish it after ``at_ready`` returns.
+
+    An already public sequence with identical SHA-256 content returns
+    ``stored`` even after acknowledgement; different content raises
+    ``conflict``.  While one unresolved staging record exists, every other
+    write raises ``state``.  New sequences must lie in the 64-number window
+    after the confirmed prefix; otherwise ``window``.  The callback runs once
+    after durable staging and without the journal lock.  If it raises or the
+    process is killed, the pending body stays invisible until
+    :func:`capture_resolve`.
+    """
+    journal_path = _capture_journal_path(journal)
+    seq = _capture_check_int(seq, 1, CAPTURE_MAX_PAGES)
+    payload = _capture_normalize_data(data)
+    if not callable(at_ready):
+        raise StoreError('range')
+    digest = hashlib.sha256(payload).hexdigest()
+
+    with _capture_lock(journal_path):
+        state = _capture_load_state(journal_path)
+        _capture_recover(journal_path, state)
+        count = len(state['pages'])
+        if seq > count:
+            raise StoreError('range')
+
+        record = state['records'][seq - 1]
+        if isinstance(record, list) and record[1] == _CAPTURE_PUBLIC:
+            if record[0] == digest:
+                return 'stored'
+            raise StoreError('conflict')
+
+        if state['pending'] is not None or (
+                isinstance(record, list) and record[1] == _CAPTURE_PENDING):
+            raise StoreError('state')
+
+        confirmed = int(state['confirmed'])
+        if seq <= confirmed:
+            # A confirmed prefix always retains its public identity record.
+            raise StoreError('state')
+        if seq > confirmed + CAPTURE_WINDOW:
+            raise StoreError('window')
+
+        _capture_write_body(journal_path, seq, payload, digest)
+        state['records'][seq - 1] = [digest, _CAPTURE_PENDING]
+        state['pending'] = seq
+        _capture_save_state(journal_path, state)
+
+    # The staging record is durable and private.  Release the journal lock for
+    # the handoff callback so reviewers may poll and acknowledge older,
+    # already public prefix samples while this sample waits.
+    at_ready()
+
+    with _capture_lock(journal_path):
+        state = _capture_load_state(journal_path)
+        _capture_recover(journal_path, state)
+        record = state['records'][seq - 1] if seq <= len(state['pages']) else None
+        body_path = _capture_body_path(journal_path, seq)
+        if (state.get('pending') != seq
+                or not isinstance(record, list)
+                or record[0] != digest
+                or record[1] != _CAPTURE_PENDING
+                or not os.path.isfile(body_path)
+                or os.path.getsize(body_path) != PAGE_SIZE):
+            raise StoreError('state')
+
+        record[1] = _CAPTURE_PUBLIC
+        state['pending'] = None
+        _capture_save_state(journal_path, state)
+    return 'stored'
+
+
+def capture_resolve(journal, seq, accept):
+    """Resolve one crash- or callback-left pending staging record.
+
+    ``accept=True`` makes the staged sample public and returns ``stored``;
+    ``accept=False`` discards its body and record and returns ``discarded``.
+    A missing or differently numbered pending record raises ``state``.
+    """
+    journal_path = _capture_journal_path(journal)
+    seq = _capture_check_int(seq, 1, CAPTURE_MAX_PAGES)
+    if not isinstance(accept, bool):
+        raise StoreError('range')
+
+    with _capture_lock(journal_path):
+        state = _capture_load_state(journal_path)
+        _capture_recover(journal_path, state)
+        count = len(state['pages'])
+        if seq > count:
+            raise StoreError('range')
+        record = state['records'][seq - 1]
+        if (state.get('pending') != seq
+                or not isinstance(record, list)
+                or record[1] != _CAPTURE_PENDING):
+            raise StoreError('state')
+
+        body_path = _capture_body_path(journal_path, seq)
+        if accept:
+            if not os.path.isfile(body_path) or os.path.getsize(body_path) != PAGE_SIZE:
+                raise StoreError('state')
+            record[1] = _CAPTURE_PUBLIC
+            state['pending'] = None
+            _capture_save_state(journal_path, state)
+            return 'stored'
+
+        # Mark the discard atomically first; recovery removes the orphan body
+        # if this process dies before the unlink below.
+        state['records'][seq - 1] = None
+        state['pending'] = None
+        _capture_save_state(journal_path, state)
+        _capture_unlink_quiet(body_path)
+        _capture_unlink_quiet(body_path + '.tmp')
+        with contextlib.suppress(OSError):
+            _fsync_dir(_capture_bodies_dir(journal_path))
+        return 'discarded'
+
+
+def capture_poll(journal, limit):
+    """Poll the contiguous public prefix without acknowledging it.
+
+    Returns ``(through, differences)``.  At most ``limit`` (1..64) consecutive
+    public sequences beginning immediately after the confirmed prefix are
+    covered; a missing or pending sequence stops the scan.  ``through`` is the
+    last covered sequence and equals the confirmed sequence for an empty scan.
+    ``differences`` is ascending ``(seq, page, data)`` for complete stored
+    readbacks whose SHA-256 differs from the frozen reference page identity.
+    """
+    journal_path = _capture_journal_path(journal)
+    limit = _capture_check_int(limit, 1, CAPTURE_MAX_LIMIT)
+
+    with _capture_lock(journal_path):
+        state = _capture_load_state(journal_path)
+        _capture_recover(journal_path, state)
+        pages = state['pages']
+        references = state['refs']
+        records = state['records']
+        through = int(state['confirmed'])
+        differences = []
+
+        for _ in range(limit):
+            seq = through + 1
+            if seq > len(pages):
+                break
+            record = records[seq - 1]
+            if not isinstance(record, list) or record[1] != _CAPTURE_PUBLIC:
+                break
+            through = seq
+            if record[0] == references[seq - 1]:
+                continue
+
+            body_path = _capture_body_path(journal_path, seq)
+            try:
+                with open(body_path, 'rb') as handle:
+                    data = handle.read()
+            except OSError as exc:
+                raise StoreError('state') from exc
+            if (len(data) != PAGE_SIZE
+                    or hashlib.sha256(data).hexdigest() != record[0]):
+                raise StoreError('state')
+            differences.append((seq, int(pages[seq - 1]), data))
+
+    return through, tuple(differences)
+
+
+def capture_ack(journal, through):
+    """Confirm a contiguous public prefix and reclaim its page bodies.
+
+    Returns the resulting confirmed sequence.  Re-acknowledging an already
+    confirmed prefix has no effect.  A ``through`` that crosses a missing or
+    still-private sample raises ``gap``; an out-of-range integer raises
+    ``range``.  Hash identities are retained so identical replays remain
+    idempotent and changed replays remain conflicts after body reclamation.
+    """
+    journal_path = _capture_journal_path(journal)
+    through = _capture_check_int(through, 0, CAPTURE_MAX_PAGES)
+
+    with _capture_lock(journal_path):
+        state = _capture_load_state(journal_path)
+        _capture_recover(journal_path, state)
+        count = len(state['pages'])
+        if through > count:
+            raise StoreError('range')
+        confirmed = int(state['confirmed'])
+        if through <= confirmed:
+            return confirmed
+
+        records = state['records']
+        for seq in range(confirmed + 1, through + 1):
+            record = records[seq - 1]
+            if not isinstance(record, list) or record[1] != _CAPTURE_PUBLIC:
+                raise StoreError('gap')
+
+        state['confirmed'] = through
+        _capture_save_state(journal_path, state)
+        _capture_reclaim_confirmed(journal_path, state)
+        return through
