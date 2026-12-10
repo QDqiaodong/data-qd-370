@@ -10,6 +10,13 @@ and takeover (``mirror_stage``/``mirror_promote``) that hand a fixed target
 generation to an independent backup store through a size-bounded spool.  A main
 station can additionally opt into bounded bad-page repair
 (``enable_repair``/``repair_pages``) backed by a caller-owned reserve directory.
+
+Finally it supports cross-generation trial receipts for a fixed checklist
+(``qual_setup``/``qual_record``/``qual_allocate``): one root binds one
+independent dossier and one table of 1..128 byte intervals; receipts sampled
+from up to two generations back are classified stale/pass/mismatch against the
+change history and current bytes, and allocation matches every check to a
+distinct witnessing station.
 """
 import contextlib
 import fcntl
@@ -918,6 +925,7 @@ def publish(root, expected, source, at_gate):
                 raise StoreError('corrupt')
 
         new_generation = meta['current'] + 1
+        qual_old_hashes = list(meta['generations'][str(meta['current'])])
         meta['generations'][str(new_generation)] = candidate
         meta['current'] = new_generation
         # Only the new current generation and a still-pinned reference may
@@ -929,6 +937,11 @@ def publish(root, expected, source, at_gate):
             if generation not in keep_generations:
                 del meta['generations'][generation]
         _save_meta(root, meta)
+        # Qualification change history is accounted while the new generation is
+        # already readable and before the handoff record is removed, so a
+        # publisher killed on the way out still leaves the interval-change
+        # record.  The qual entry points reconcile any remaining gap lazily.
+        _qual_note_publish(root, qual_old_hashes, new_generation, candidate)
         os.unlink(pending)
         handoff_open = False
         _gc(root, meta)
@@ -1391,3 +1404,619 @@ def mirror_promote(backup, offer):
         _gc(backup, meta)
         _fsync_dir(backup)
     return target_gen
+
+
+# ---------------------------------------------------------------------------
+# Cross-generation qualification receipts
+#
+# A trial station applies for release with receipts recorded against earlier
+# generations of the installed reference image.  ``qual_setup`` binds one
+# installed generation-1 main store to one caller-owned, initially empty
+# dossier and one fixed checklist of 1..128 ``(probe, start, size)`` intervals
+# (check numbers are distinct integers in 1..128; intervals are 1..32 bytes
+# inside the 1 MiB window and may cross pages or overlap).  The binding is
+# one-shot: a second setup, or setup once the store has advanced past
+# generation 1, raises ``StoreError('state')``.
+#
+# Each ``qual_record`` batch is validated whole before anything is persisted;
+# every report gets one of ``stale``/``pass``/``mismatch`` in input order.  A
+# receipt is stale when its sampling generation is in the future or more than
+# two generations behind the current one, or when any *successful* publish
+# after the sampling generation changed bytes inside its interval -- even if a
+# later revision changed those bytes back.  Passing receipts are durably kept
+# as ``(probe, station)`` credentials with their sampling generation and bytes;
+# identical repeated receipts add no credential.  ``qual_allocate`` returns the
+# current generation and a sorted ``(probe, station)`` assignment covering
+# every check with a still-valid receipt and no station witnessing two checks,
+# or ``None`` when no such matching exists.
+#
+# The durable interval-change history lives in the dossier as a list of
+# ``{g, p}`` events (the successful publish of generation ``g`` changed the
+# intervals of probes ``p``).  The publish commit hook accounts the exact
+# old->new interval transition while holding the store lock; every qual entry
+# point also reconciles a generation it observes that the hook did not account
+# for (for example because the publisher was killed between the metadata become
+# readable and the hook), comparing the current intervals with the dossier's
+# last baseline.  All qual lock ordering is root lock -> dossier lock, the same
+# order the publish hook uses, so the gate wait and killed-commit paths stay
+# deadlock-free.  Interval bytes are read with exact ``pread`` segments so a
+# 128-check/64-page workstation stays inside its read budget.
+# ---------------------------------------------------------------------------
+
+QUAL_BINDING = 'qual.json'          # root-side pointer to the dossier
+QUAL_STATE = 'qual-state.json'       # dossier-side fixed table + credentials
+QUAL_LOCK = 'qual.lock'             # dossier cross-process lock
+QUAL_MAGIC = 'HIQUAL1'
+QUAL_MAX_PROBES = 128
+QUAL_MAX_REPORTS = 128
+QUAL_MAX_STATION = 128
+QUAL_MAX_INTERVAL = 32
+QUAL_LOOKBACK = 2                   # receipts may sample C-2..C
+
+
+def _qual_binding_path(root):
+    return os.path.join(root, QUAL_BINDING)
+
+
+def _qual_state_path(dossier):
+    return os.path.join(os.fspath(dossier), QUAL_STATE)
+
+
+def _qual_load_binding(root):
+    """Return the root's qual binding dict, or None when not enabled."""
+    try:
+        with open(_qual_binding_path(root), encoding='utf-8') as handle:
+            binding = json.load(handle)
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(binding, dict) or not isinstance(binding.get('dossier'), str):
+        return None
+    return binding
+
+
+def _qual_load_state(dossier):
+    try:
+        with open(_qual_state_path(dossier), 'rb') as handle:
+            state = json.loads(handle.read().decode('utf-8'))
+    except (FileNotFoundError, OSError, ValueError):
+        return None
+    if not isinstance(state, dict) or state.get('magic') != QUAL_MAGIC:
+        return None
+    return state
+
+
+def _qual_write_state(dossier, state):
+    """Atomically replace the dossier state, fsyncing file and directory."""
+    directory = os.fspath(dossier)
+    os.makedirs(directory, exist_ok=True)
+    path = _qual_state_path(dossier)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as handle:
+        json.dump(state, handle, separators=(',', ':'), sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    _fsync_dir(directory)
+
+
+@contextlib.contextmanager
+def _qual_dossier_lock(dossier):
+    """Exclusive cross-process lock living inside the dossier directory."""
+    dossier = os.fspath(dossier)
+    os.makedirs(dossier, exist_ok=True)
+    fd = os.open(os.path.join(dossier, QUAL_LOCK), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        # A writer killed mid-replace may have left the fixed temp file; the
+        # lock guarantees no live writer remains.  The logical-size budget
+        # counts temps, so drop the stale one before proceeding.
+        try:
+            stale = _qual_state_path(dossier) + '.tmp'
+            if os.path.exists(stale):
+                os.unlink(stale)
+        except OSError:
+            pass
+        yield
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+
+def _qual_validate_probes(probes):
+    """Validate the fixed checklist; return ``(ordered_items, table)``.
+
+    ``ordered_items`` is the setup input order as ``(probe, start, size)``;
+    ``table`` maps each distinct probe number to ``(start, size)``.
+    """
+    if isinstance(probes, (str, bytes)):
+        raise StoreError('range')
+    try:
+        items = list(probes)
+    except TypeError as exc:
+        raise StoreError('range') from exc
+    if not 1 <= len(items) <= QUAL_MAX_PROBES:
+        raise StoreError('range')
+    ordered = []
+    table = {}
+    for item in items:
+        if not isinstance(item, (tuple, list)) or len(item) != 3:
+            raise StoreError('range')
+        probe, start, size = item
+        if isinstance(probe, bool) or not isinstance(probe, int):
+            raise StoreError('range')
+        if not 1 <= probe <= QUAL_MAX_PROBES or probe in table:
+            raise StoreError('range')
+        if isinstance(start, bool) or not isinstance(start, int) or start < 0:
+            raise StoreError('range')
+        if isinstance(size, bool) or not isinstance(size, int):
+            raise StoreError('range')
+        if not 1 <= size <= QUAL_MAX_INTERVAL:
+            raise StoreError('range')
+        if start + size > IMAGE_END:
+            raise StoreError('range')
+        ordered.append((probe, start, size))
+        table[probe] = (start, size)
+    return ordered, table
+
+
+def _qual_validate_reports(table, generation, reports):
+    """Validate one report batch against the fixed table.
+
+    Returns normalized ``(probe, station, bytes)`` tuples in input order.
+    Every structural problem raises ``StoreError('range')`` before any state
+    is touched, so a rejected batch leaves no partial credentials.
+    """
+    if isinstance(generation, bool) or not isinstance(generation, int) or generation <= 0:
+        raise StoreError('range')
+    if isinstance(reports, (str, bytes)):
+        raise StoreError('range')
+    try:
+        items = list(reports)
+    except TypeError as exc:
+        raise StoreError('range') from exc
+    if not 1 <= len(items) <= QUAL_MAX_REPORTS:
+        raise StoreError('range')
+    normalized = []
+    for item in items:
+        if not isinstance(item, (tuple, list)) or len(item) != 3:
+            raise StoreError('range')
+        probe, station, data = item
+        if isinstance(probe, bool) or not isinstance(probe, int) or probe not in table:
+            raise StoreError('range')
+        if isinstance(station, bool) or not isinstance(station, int):
+            raise StoreError('range')
+        if not 1 <= station <= QUAL_MAX_STATION:
+            raise StoreError('range')
+        if isinstance(data, (bytes, bytearray, memoryview)):
+            data = bytes(data)
+        else:
+            raise StoreError('range')
+        if len(data) != table[probe][1]:
+            raise StoreError('range')
+        normalized.append((probe, station, data))
+    return normalized
+
+
+def _qual_read_segment(root, digest, offset, length):
+    """Read exactly ``length`` bytes from one content-addressed page body."""
+    path = _page_path(root, digest)
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        chunks = []
+        remaining = length
+        pos = offset
+        while remaining > 0:
+            chunk = os.pread(fd, remaining, pos)
+            if not chunk:
+                raise OSError('short read of qualification page body')
+            chunks.append(chunk)
+            pos += len(chunk)
+            remaining -= len(chunk)
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _qual_interval_bytes(root, hashes, start, size):
+    """Read a checklist interval, crossing at most one 4 KiB page boundary.
+
+    Intervals are at most 32 bytes, so a segment read never pulls a whole
+    page; this keeps the process read-character budget bounded.
+    """
+    result = bytearray()
+    pos = start
+    remaining = size
+    while remaining > 0:
+        page = pos // PAGE_SIZE
+        offset = pos - page * PAGE_SIZE
+        take = min(remaining, PAGE_SIZE - offset)
+        result += _qual_read_segment(root, hashes[page], offset, take)
+        pos += take
+        remaining -= take
+    return bytes(result)
+
+
+def _qual_receipt_stale(sampling_generation, probe, current, events):
+    """The durable staleness predicate shared by record and allocation."""
+    if sampling_generation > current or sampling_generation < current - QUAL_LOOKBACK:
+        return True
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        try:
+            changed_generation = int(event.get('g', 0))
+        except (TypeError, ValueError):
+            continue
+        # The publish that created ``changed_generation`` happened after the
+        # receipt was sampled and touched this interval's bytes.
+        if changed_generation > sampling_generation and probe in event.get('p', ()):
+            return True
+    return False
+
+
+def _qual_reconcile(state, probes, current_generation, intervals):
+    """Fold an unaccounted current generation into the change history.
+
+    The publish hook normally records the exact transition.  If the current
+    generation advanced without the hook completing (publisher killed right
+    after the metadata became readable), diff the current intervals against
+    the dossier baseline of the last accounted generation and attribute the
+    difference to the observed current generation.  Returns whether state
+    changed.  Caller holds the root lock and the dossier lock.
+    """
+    events = state.setdefault('events', [])
+    if not isinstance(events, list):
+        events = []
+        state['events'] = events
+    try:
+        accounted = int(state.get('accounted', 1))
+    except (TypeError, ValueError):
+        accounted = 1
+    dirty = False
+    if current_generation > accounted:
+        baseline = state.get('baseline')
+        if not isinstance(baseline, dict):
+            baseline = {}
+        changed = []
+        for probe, _start, _size in probes:
+            old_hex = baseline.get(str(probe))
+            try:
+                old_bytes = bytes.fromhex(old_hex) if isinstance(old_hex, str) else None
+            except ValueError:
+                old_bytes = None
+            if old_bytes != intervals[probe]:
+                changed.append(probe)
+        events.append({'g': current_generation, 'p': sorted(changed)})
+        state['accounted'] = current_generation
+        dirty = True
+    baseline_now = {str(probe): intervals[probe].hex() for probe, _s, _z in probes}
+    if state.get('baseline') != baseline_now:
+        state['baseline'] = baseline_now
+        dirty = True
+    return dirty
+
+
+def _qual_matching(probe_ids, edges):
+    """Return ``((probe, station), ...)`` sorted by probe, or None.
+
+    A station may witness at most one check; this is a bipartite matching of
+    every required probe to one of its currently valid stations.  Kuhn
+    augmenting paths with ascending station order are deterministic and any
+    complete matching is accepted by the contract.
+    """
+    ordered = sorted(probe_ids)
+    station_owner = {}
+
+    def augment(probe, seen):
+        for station in edges.get(probe, ()):
+            if station in seen:
+                continue
+            seen.add(station)
+            owner = station_owner.get(station)
+            if owner is None or augment(owner, seen):
+                station_owner[station] = probe
+                return True
+        return False
+
+    for probe in ordered:
+        if not augment(probe, set()):
+            return None
+    station_of_probe = {probe: station for station, probe in station_owner.items()}
+    return tuple((probe, station_of_probe[probe]) for probe in ordered)
+
+
+def _qual_prune_creds(creds, current, events):
+    """Drop persisted receipts that can no longer testify at ``current``.
+
+    Staleness for a fixed sampled generation is monotonic (the generation
+    window only shrinks and change events only accumulate), so pruning never
+    removes a receipt allocation could still select.  Returns the number of
+    removed records.  ``creds`` maps ``str(probe)`` to a list of compact
+    ``[station, generation, bytes_hex]`` receipts.
+    """
+    removed = 0
+    if not isinstance(creds, dict):
+        return removed
+    for probe_key, records in list(creds.items()):
+        try:
+            probe = int(probe_key)
+        except (TypeError, ValueError):
+            del creds[probe_key]
+            removed += 1
+            continue
+        if not isinstance(records, list):
+            del creds[probe_key]
+            removed += 1
+            continue
+        kept = []
+        for record in records:
+            if not isinstance(record, (list, tuple)) or len(record) != 3:
+                removed += 1
+                continue
+            try:
+                station = int(record[0])
+                sampled = int(record[1])
+                receipt_hex = record[2]
+                bytes.fromhex(receipt_hex)
+            except (TypeError, ValueError):
+                removed += 1
+                continue
+            if not 1 <= station <= QUAL_MAX_STATION:
+                removed += 1
+                continue
+            if _qual_receipt_stale(sampled, probe, current, events):
+                removed += 1
+                continue
+            kept.append(list(record))
+        if kept:
+            creds[probe_key] = kept
+        else:
+            del creds[probe_key]
+    return removed
+
+
+def qual_setup(root, dossier, probes):
+    """Bind one installed generation-1 main store to a dossier and checklist.
+
+    ``dossier`` must be an independent empty directory (created if missing).
+    The checklist has 1..128 ``(probe, start, size)`` entries with distinct
+    probe numbers in 1..128, 1..32-byte intervals fully inside
+    ``0..0xfffff``; intervals may cross pages and overlap.  Returns ``None``.
+    A repeated setup, a second binding of the same root, or setup on a store
+    whose current generation is not 1 raises ``StoreError('state')``;
+    malformed checklists raise ``StoreError('range')``.
+    """
+    root = _root(root)
+    dossier = os.fspath(dossier)
+    ordered, _table = _qual_validate_probes(probes)
+    _ensure_initialized(root)
+    with _locked(root, _LOCK):
+        _recover(root)
+        meta = _load_meta(root)
+        if meta.get('current') != 1:
+            raise StoreError('state')
+        if _qual_load_binding(root) is not None:
+            raise StoreError('state')
+        os.makedirs(dossier, exist_ok=True)
+        try:
+            leftovers = os.listdir(dossier)
+        except OSError as exc:
+            raise StoreError('state') from exc
+        if leftovers:
+            raise StoreError('state')
+
+        hashes = meta['generations']['1']
+        baseline = {
+            str(probe): _qual_interval_bytes(root, hashes, start, size).hex()
+            for probe, start, size in ordered
+        }
+        state = {
+            'magic': QUAL_MAGIC,
+            'root': os.path.abspath(root),
+            'probes': [[probe, start, size] for probe, start, size in ordered],
+            'accounted': 1,
+            'baseline': baseline,
+            'events': [],
+            'creds': {},
+        }
+        with _qual_dossier_lock(dossier):
+            # The dossier state is durable first; the root binding is the
+            # commit marker that makes the qualification section visible.
+            _qual_write_state(dossier, state)
+            binding_tmp = _qual_binding_path(root) + '.tmp'
+            with open(binding_tmp, 'w', encoding='utf-8') as handle:
+                json.dump({'dossier': os.path.abspath(dossier)}, handle,
+                          separators=(',', ':'))
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(binding_tmp, _qual_binding_path(root))
+            _fsync_dir(root)
+    return None
+
+
+def qual_record(root, generation, reports):
+    """Classify and durably admit one batch of 1..128 trial receipts.
+
+    Returns the status tuple (``stale``/``pass``/``mismatch``) aligned with
+    ``reports``.  Invalid generation, checklist references, station numbers or
+    byte lengths raise ``StoreError('range')`` with no partial persistence;
+    calling on a root that never enabled qualification raises
+    ``StoreError('state')``.  Only exact current-byte matches that are not
+    stale become durable ``(probe, station)`` credentials.
+    """
+    root = _root(root)
+    _ensure_initialized(root)
+    binding = _qual_load_binding(root)
+    if binding is None:
+        raise StoreError('state')
+    dossier = binding['dossier']
+
+    # Validate the whole batch against the fixed table before taking any lock
+    # or mutating state; a malformed batch leaves no partial records.
+    early_state = _qual_load_state(dossier)
+    if (early_state is None or early_state.get('magic') != QUAL_MAGIC
+            or os.path.abspath(early_state.get('root', '')) != os.path.abspath(root)
+            or not isinstance(early_state.get('probes'), list)):
+        raise StoreError('state')
+    probe_items = [(int(item[0]), int(item[1]), int(item[2]))
+                   for item in early_state['probes']]
+    table = {probe: (start, size) for probe, start, size in probe_items}
+    normalized = _qual_validate_reports(table, generation, reports)
+
+    with _locked(root, _LOCK):
+        _recover(root)
+        meta = _load_meta(root)
+        current = int(meta['current'])
+        hashes = meta['generations'][str(current)]
+        intervals = {
+            probe: _qual_interval_bytes(root, hashes, start, size)
+            for probe, start, size in probe_items
+        }
+        with _qual_dossier_lock(dossier):
+            state = _qual_load_state(dossier)
+            if (state is None or state.get('magic') != QUAL_MAGIC
+                    or os.path.abspath(state.get('root', '')) != os.path.abspath(root)):
+                raise StoreError('state')
+            dirty = _qual_reconcile(state, probe_items, current, intervals)
+            events = state.get('events', [])
+            creds = state.setdefault('creds', {})
+            if not isinstance(creds, dict):
+                creds = {}
+                state['creds'] = creds
+
+            statuses = []
+            for probe, station, data in normalized:
+                if _qual_receipt_stale(generation, probe, current, events):
+                    statuses.append('stale')
+                    continue
+                if data != intervals[probe]:
+                    statuses.append('mismatch')
+                    continue
+                statuses.append('pass')
+                records = creds.setdefault(str(probe), [])
+                if not isinstance(records, list):
+                    records = []
+                    creds[str(probe)] = records
+                entry = [station, generation, data.hex()]
+                # Repeated identical valid receipts add no credential.
+                if entry not in records:
+                    records.append(entry)
+                    dirty = True
+            if _qual_prune_creds(creds, current, events):
+                dirty = True
+            if dirty:
+                _qual_write_state(dossier, state)
+    return tuple(statuses)
+
+
+def qual_allocate(root):
+    """Return ``(current_generation, assignment)`` for release judgment.
+
+    ``assignment`` is a tuple of ``(probe, station)`` pairs sorted by probe
+    number when every checklist check has a still-valid receipt and no
+    station witnesses more than one check; otherwise ``assignment`` is None.
+    The decision uses one current generation and the atomically committed
+    credential set.  It never touches the quality-control pin or credential.
+    """
+    root = _root(root)
+    _ensure_initialized(root)
+    binding = _qual_load_binding(root)
+    if binding is None:
+        raise StoreError('state')
+    dossier = binding['dossier']
+
+    with _locked(root, _LOCK):
+        _recover(root)
+        meta = _load_meta(root)
+        current = int(meta['current'])
+        hashes = meta['generations'][str(current)]
+        with _qual_dossier_lock(dossier):
+            state = _qual_load_state(dossier)
+            if (state is None or state.get('magic') != QUAL_MAGIC
+                    or os.path.abspath(state.get('root', '')) != os.path.abspath(root)
+                    or not isinstance(state.get('probes'), list)):
+                raise StoreError('state')
+            probe_items = [(int(item[0]), int(item[1]), int(item[2]))
+                           for item in state['probes']]
+            intervals = {
+                probe: _qual_interval_bytes(root, hashes, start, size)
+                for probe, start, size in probe_items
+            }
+            dirty = _qual_reconcile(state, probe_items, current, intervals)
+            events = state.get('events', [])
+            creds = state.get('creds', {})
+            if not isinstance(creds, dict):
+                creds = {}
+
+            edges = {}
+            for probe, _start, _size in probe_items:
+                stations = []
+                records = creds.get(str(probe), [])
+                if isinstance(records, list):
+                    for record in records:
+                        if not isinstance(record, (list, tuple)) or len(record) != 3:
+                            continue
+                        try:
+                            station = int(record[0])
+                            sampling_generation = int(record[1])
+                            receipt_bytes = bytes.fromhex(record[2])
+                        except (TypeError, ValueError):
+                            continue
+                        if not 1 <= station <= QUAL_MAX_STATION:
+                            continue
+                        if _qual_receipt_stale(
+                                sampling_generation, probe, current, events):
+                            continue
+                        if receipt_bytes != intervals[probe]:
+                            continue
+                        stations.append(station)
+                edges[probe] = sorted(set(stations))
+
+            assignment = _qual_matching([probe for probe, _s, _z in probe_items], edges)
+            if _qual_prune_creds(creds, current, events):
+                dirty = True
+            if dirty:
+                _qual_write_state(dossier, state)
+    return current, assignment
+
+
+def _qual_note_publish(root, old_hashes, new_generation, new_hashes):
+    """Record the exact probe-interval change of a committed publish.
+
+    Best-effort hook invoked inside ``publish`` immediately after the new
+    metadata becomes readable.  Any failure is swallowed so qualification
+    bookkeeping can never change the publish contract; ``qual_record`` and
+    ``qual_allocate`` reconcile a missing/partial accounting themselves.
+    """
+    try:
+        binding = _qual_load_binding(root)
+        if binding is None:
+            return
+        dossier = binding['dossier']
+        with _qual_dossier_lock(dossier):
+            state = _qual_load_state(dossier)
+            if state is None or state.get('magic') != QUAL_MAGIC:
+                return
+            if os.path.abspath(state.get('root', '')) != os.path.abspath(root):
+                return
+            probes = [(int(item[0]), int(item[1]), int(item[2]))
+                      for item in state['probes']]
+            events = state.setdefault('events', [])
+            if any(isinstance(event, dict)
+                   and int(event.get('g', -1)) == new_generation for event in events):
+                return
+            changed = []
+            baseline = {}
+            for probe, start, size in probes:
+                old_bytes = _qual_interval_bytes(root, old_hashes, start, size)
+                new_bytes = _qual_interval_bytes(root, new_hashes, start, size)
+                baseline[str(probe)] = new_bytes.hex()
+                if old_bytes != new_bytes:
+                    changed.append(probe)
+            events.append({'g': new_generation, 'p': sorted(changed)})
+            state['accounted'] = new_generation
+            state['baseline'] = baseline
+            _qual_write_state(dossier, state)
+    except Exception:
+        # Never let qualification tracking perturb the main publish result.
+        pass

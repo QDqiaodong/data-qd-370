@@ -36,7 +36,80 @@ def main():
             result = {'ok': True}
         elif op == 'size':
             result = {'size': directory_size(root),
-                      'pending': os.path.exists(os.path.join(root, 'pending.json'))}
+                      'pending': os.path.exists(os.path.join(root, 'pending.json')),
+                      'dossier_size': directory_size(command['dossier'])
+                      if command.get('dossier') else None}
+        elif op == 'qual_setup':
+            hex_image.qual_setup(root, command['dossier'], command['probes'])
+            result = {'ok': True}
+        elif op == 'qual_record':
+            reports = [(int(p), int(s), bytes.fromhex(d))
+                       for p, s, d in command['reports']]
+            statuses = hex_image.qual_record(
+                root, int(command['generation']), reports)
+            result = {'statuses': list(statuses)}
+        elif op == 'qual_allocate':
+            generation, assignment = hex_image.qual_allocate(root)
+            result = {'generation': generation,
+                      'assignment': None if assignment is None
+                      else [list(pair) for pair in assignment]}
+        elif op == 'qual_stress':
+            # Metered workstation sequence: payloads are decoded in memory
+            # before the rchar/mapping baseline, and the window runs from
+            # entering publish through qual_allocate returning.
+            import base64
+            from io import BytesIO
+
+            if 'hex_b64' in command:
+                hex_bytes = base64.b64decode(command['hex_b64'])
+            else:
+                hex_bytes = bytes.fromhex(command['hex_hex'])
+            reports = [(int(p), int(s), bytes.fromhex(d))
+                       for p, s, d in command['reports']]
+
+            def _rchar():
+                with open('/proc/self/io', encoding='utf-8') as handle:
+                    for line in handle:
+                        if line.startswith('rchar:'):
+                            return int(line.split()[1])
+                return 0
+
+            def _maps_total():
+                total = 0
+                with open('/proc/self/maps', encoding='utf-8') as handle:
+                    for line in handle:
+                        fields = line.split()
+                        if len(fields) < 6:
+                            continue
+                        path = fields[-1]
+                        if not path.startswith('/') or not os.path.isfile(path):
+                            continue
+                        low, high = fields[0].split('-')
+                        total += int(high, 16) - int(low, 16)
+                return total
+
+            rchar_before = _rchar()
+            maps_before = _maps_total()
+            with BytesIO(hex_bytes) as source:
+                generation = hex_image.publish(
+                    root, int(command['expected']), source, lambda: None)
+            statuses = hex_image.qual_record(root, generation, reports)
+            current, assignment = hex_image.qual_allocate(root)
+            rchar_delta = _rchar() - rchar_before
+            maps_delta = max(0, _maps_total() - maps_before)
+            result = {
+                'generation': generation,
+                'current': current,
+                'statuses': list(statuses),
+                'assignment': None if assignment is None
+                else [list(pair) for pair in assignment],
+                'rchar': rchar_delta,
+                'maps': maps_delta,
+                'budget_total': rchar_delta + maps_delta,
+                'root_size': directory_size(root),
+                'dossier_size': directory_size(command['dossier'])
+                if command.get('dossier') else None,
+            }
         elif op == 'enable_repair':
             hex_image.enable_repair(root, command['reserve'])
             result = {'ok': True}
